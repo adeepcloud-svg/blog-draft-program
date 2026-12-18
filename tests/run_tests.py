@@ -50,17 +50,25 @@ with tempfile.TemporaryDirectory() as tmp:
         'highlight: "시급 10,700원"', 'highlight: "없는 줄"'))
     check("highlight가 lines에 없으면 중단", not load_package(d).ok)
 
-    # 너무 긴 멘트는 썸네일 생성 단계에서 중단
+    # 너무 긴 멘트도 중단하지 않고 줄바꿈+폰트 축소로 썸네일을 만든다
     d = variant(tmp + "e", lambda s: s.replace(
         'lines: ["2027 최저임금", "시급 10,700원", "1월 1일부터"]',
         'lines: ["이것은 여백에 절대 들어가지 않는 아주아주 긴 썸네일 멘트입니다", "둘째 줄"]'
     ).replace('highlight: "시급 10,700원"', 'highlight: "둘째 줄"'))
     pkg = load_package(d)
-    try:
-        make_thumbnail(pkg)
-        check("긴 멘트 썸네일 중단", False)
-    except ThumbnailError:
-        check("긴 멘트 썸네일 중단", True)
+    out = make_thumbnail(pkg)
+    check("긴 멘트도 자동 축소로 썸네일 생성", out.is_file())
+
+    # 실사용 사례: 긴 제목에서 자동 생성된 멘트 (2026-12-18 스크린샷)
+    d = variant(tmp + "f", lambda s: s.replace(
+        'lines: ["2027 최저임금", "시급 10,700원", "1월 1일부터"]',
+        'lines: ["연말정산, 12월에 넣고 1월에 확인한다", '
+        '"연금계좌 900만 원과 1월 15일 간소화 개통"]'
+    ).replace('highlight: "시급 10,700원"',
+              'highlight: "연금계좌 900만 원과 1월 15일 간소화 개통"'))
+    pkg = load_package(d)
+    out = make_thumbnail(pkg)
+    check("긴 제목 멘트 썸네일 생성", out.is_file())
 
 blocks, warnings = parse_post("| a | b |\n|---|---|\n| 1 |  |\n")
 check("표 빈 셀 자동수정(경고 없음)", warnings == [])

@@ -9,8 +9,9 @@
 - 낙찰해적단: 흰색 + 골드, 외곽선 다크 네이비
 - 바디 리바이브: 다크 틸 + 틸 강조, 흰 외곽선 (밝은 배경 전제)
 
-문구가 여백 폭을 넘으면 자동 축소하고, 최소 크기 아래로 내려가면
-ThumbnailError로 중단한다 (읽을 수 없는 썸네일을 만들지 않음).
+문구가 여백 폭을 넘으면 자동 줄바꿈하고 폰트를 단계적으로 축소한다.
+그래도 안 들어가면 사용 폭을 넓히고, 마지막에는 줄 수를 줄여서라도
+썸네일을 만든다 (긴 멘트 때문에 중단하지 않음).
 """
 from __future__ import annotations
 
@@ -38,7 +39,9 @@ FONT_CANDIDATES = [
 
 MAX_WIDTH_RATIO = {"left": 0.58, "center": 0.88, "bottom": 0.88}
 START_SIZE_RATIO = 0.12    # 이미지 높이 대비 시작 글자 크기
-MIN_SIZE_RATIO = 0.045     # 이 아래로 축소해야 하면 중단
+MIN_SIZE_RATIO = 0.02      # 절대 최소 (이 아래로는 줄이지 않고 줄 수를 줄임)
+PREFERRED_MIN_RATIO = 0.045  # 이 크기까지는 원래 여백 폭 안에서 해결 시도
+MAX_LINES = 6              # 자동 줄바꿈 후 허용 줄 수
 LINE_SPACING = 1.18
 
 
@@ -106,30 +109,90 @@ def make_thumbnail(pkg, out_name: str = "thumb_final.png") -> Path:
     draw = ImageDraw.Draw(img)
     font_path = find_font()
 
-    max_w = int(W * MAX_WIDTH_RATIO.get(position, 0.58))
-    size = int(H * START_SIZE_RATIO)
-    min_size = int(H * MIN_SIZE_RATIO)
+    base_ratio = MAX_WIDTH_RATIO.get(position, 0.58)
+    # 세로로 긴 이미지에서 높이만 기준으로 잡으면 글자가 과하게 커진다
+    start_size = max(20, int(min(H * START_SIZE_RATIO, W * 0.13)))
+    preferred_min = max(20, int(min(H * PREFERRED_MIN_RATIO, W * 0.05)))
+    abs_min = max(18, int(min(H * MIN_SIZE_RATIO, W * 0.028)))
     stroke_w = lambda s: max(2, round(s * 0.09))
 
-    while size >= min_size:
+    def text_w(text, font, size):
+        return draw.textbbox((0, 0), text, font=font,
+                             stroke_width=stroke_w(size))[2]
+
+    def wrap_line(line, font, size, max_w):
+        """단어 경계에서 줄바꿈. 한 단어가 폭보다 길면 글자 단위로 자른다."""
+        chunks, cur = [], ""
+        for word in line.split():
+            cand = f"{cur} {word}".strip()
+            if text_w(cand, font, size) <= max_w:
+                cur = cand
+                continue
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            while word and text_w(word, font, size) > max_w:
+                cut = max(1, int(len(word) * max_w
+                                 / max(1, text_w(word, font, size))))
+                while cut > 1 and text_w(word[:cut], font, size) > max_w:
+                    cut -= 1
+                chunks.append(word[:cut])
+                word = word[cut:]
+            cur = word
+        if cur:
+            chunks.append(cur)
+        return chunks or [line]
+
+    def layout(size, max_w):
         font = _load_font(font_path, size)
-        widths = [
-            draw.textbbox((0, 0), line, font=font, stroke_width=stroke_w(size))[2]
-            for line in lines
-        ]
-        block_h = int(size * LINE_SPACING) * len(lines)
-        if max(widths) <= max_w and block_h <= H * 0.8:
-            break
-        size = int(size * 0.92)
+        rendered = []
+        for line in lines:
+            for chunk in wrap_line(line, font, size, max_w):
+                rendered.append((chunk, line == highlight))
+        block_h = int(size * LINE_SPACING) * len(rendered)
+        return rendered, block_h
+
+    def fits(size, max_w):
+        rendered, block_h = layout(size, max_w)
+        if len(rendered) <= MAX_LINES and block_h <= H * 0.85:
+            return rendered
+        return None
+
+    def search(max_w, floor):
+        size = start_size
+        while size >= floor:
+            rendered = fits(size, max_w)
+            if rendered is not None:
+                return size, rendered
+            size = int(size * 0.92)
+        return None
+
+    # 1) 원래 여백 폭 안에서 줄바꿈+축소 (선호 최소 크기까지)
+    # 2) 폭을 넓혀서 다시, 3) 절대 최소 크기까지 축소
+    found = search(int(W * base_ratio), preferred_min)
+    if found is None and base_ratio < 0.88:
+        found = search(int(W * 0.88), preferred_min)
+    if found is None:
+        found = search(int(W * 0.88), abs_min)
+    if found is not None:
+        size, rendered = found
     else:
-        raise ThumbnailError(
-            f"멘트가 여백에 들어가지 않습니다 (최소 크기 {min_size}px에서도 폭 초과). "
-            "멘트를 줄이거나 position을 바꾸세요."
-        )
+        # 최후 수단: 절대 최소 크기 + 들어가는 줄 수까지만 (말줄임)
+        size = abs_min
+        max_w = int(W * 0.88)
+        rendered, _ = layout(size, max_w)
+        max_fit = max(1, int(H * 0.85 / (size * LINE_SPACING)))
+        if len(rendered) > max_fit:
+            rendered = rendered[:max_fit]
+            text, hl = rendered[-1]
+            font = _load_font(font_path, size)
+            while text and text_w(text + "…", font, size) > max_w:
+                text = text[:-1]
+            rendered[-1] = (text + "…", hl)
 
     font = _load_font(font_path, size)
     line_h = int(size * LINE_SPACING)
-    block_h = line_h * len(lines)
+    block_h = line_h * len(rendered)
     margin_x = int(W * 0.055)
 
     if position == "left":
@@ -142,8 +205,9 @@ def make_thumbnail(pkg, out_name: str = "thumb_final.png") -> Path:
         x, y = W // 2, H - block_h - int(H * 0.07)
         align = "center"
 
-    for idx, line in enumerate(lines):
-        color = tone["highlight"] if line == highlight else tone["base"]
+    y = max(0, min(y, H - block_h))
+    for idx, (line, is_highlight) in enumerate(rendered):
+        color = tone["highlight"] if is_highlight else tone["base"]
         draw.text(
             (x, y + idx * line_h),
             line,
