@@ -33,13 +33,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           gh release view "v${{ steps.ver.outputs.version }}" *> $null
           if ($LASTEXITCODE -eq 0) {
             "exists=true" >> $env:GITHUB_OUTPUT
             Write-Host "release already exists, skipping"
           } else {
             "exists=false" >> $env:GITHUB_OUTPUT
+            Write-Host "release does not exist yet, building"
           }
+          exit 0
 
       - uses: actions/setup-python@v5
         if: steps.check.outputs.exists == 'false'
@@ -53,6 +57,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install pyinstaller pillow pyyaml playwright
           python tests/run_markdown_tests.py
+          python tests/run_convert_tests.py
           python tests/run_tests.py
           python tests/run_queue_tests.py
 
@@ -78,9 +83,9 @@ jobs:
             version = $version
             url = "https://github.com/${{ github.repository }}/releases/download/v$version/blog-draft-program.exe"
             sha256 = $hash
-            notes = "티스토리 마크다운 원고 지원: 본문 .md 자동 인식, blog 값 한글명·폴더명 자동 감지, 썸네일 자동 생성"
+            notes = "노을이 원고 형식 자동 변환: 마크다운·docx·txt·html 인식, blog 값 한글명·폴더명 자동 감지, 썸네일 자동 생성"
           }
           $manifest | ConvertTo-Json | Set-Content -Encoding utf8 version.json
           gh release create "v$version" dist/blog-draft-program.exe version.json `
             --title "v$version" `
-            --notes "티스토리 마크다운 원고 지원 (본문 .md 자동 인식, blog 자동 감지, 썸네일 자동 생성)"
+            --notes "노을이 원고 형식 자동 변환 (마크다운·docx·txt·html 인식, blog 자동 감지, 썸네일 자동 생성)"
