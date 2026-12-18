@@ -1,0 +1,86 @@
+name: Build and release exe
+
+# main에 푸시되면 updater.py의 VERSION을 읽어, 그 버전 릴리스가
+# 없을 때만 윈도우 exe를 빌드해 릴리스(vX.Y.Z)로 올린다.
+# 프로그램 자동 업데이트는 releases/latest/download/version.json을 본다.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $line = Select-String -Path draft_program/updater.py -Pattern 'VERSION = "(.+)"'
+          $version = $line.Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "version=$version"
+
+      - name: Check existing release
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${{ steps.ver.outputs.version }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+            Write-Host "release already exists, skipping"
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.exists == 'false'
+        with:
+          python-version: "3.12"
+
+      - name: Install deps and test
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller pillow pyyaml playwright
+          python tests/run_markdown_tests.py
+          python tests/run_tests.py
+          python tests/run_queue_tests.py
+
+      - name: Build exe
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --name blog-draft-program `
+            --collect-all playwright `
+            --collect-submodules draft_program `
+            blog_draft_program.py
+
+      - name: Make version.json and release
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $hash = (Get-FileHash dist/blog-draft-program.exe -Algorithm SHA256).Hash.ToLower()
+          $manifest = [ordered]@{
+            version = $version
+            url = "https://github.com/${{ github.repository }}/releases/download/v$version/blog-draft-program.exe"
+            sha256 = $hash
+            notes = "티스토리 마크다운 원고 지원: 본문 .md 자동 인식, blog 값 한글명·폴더명 자동 감지, 썸네일 자동 생성"
+          }
+          $manifest | ConvertTo-Json | Set-Content -Encoding utf8 version.json
+          gh release create "v$version" dist/blog-draft-program.exe version.json `
+            --title "v$version" `
+            --notes "티스토리 마크다운 원고 지원 (본문 .md 자동 인식, blog 자동 감지, 썸네일 자동 생성)"
