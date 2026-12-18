@@ -340,7 +340,8 @@ def _is_package(folder: Path) -> bool:
     # meta.yaml + 본문 마크다운(post.md 아니어도 됨)이면 패키지다.
     # 티스토리 원고가 마크다운 파일 하나로 오는 경우(2026-12-18)를
     # 변환 없이 그대로 큐에 넣는다.
-    return (folder / "meta.yaml").is_file() \
+    return any((folder / n).is_file()
+               for n in ("meta.yaml", "meta.yml", "meta.json")) \
         and find_post_file(folder) is not None
 
 
@@ -434,7 +435,7 @@ def _discover_units(sync_dir: Path, out_root: Path) -> list[tuple[Path, str]]:
 
 # 변환 로직이 바뀌면 올려서 옛 변환 캐시를 무효화한다
 # (제목/썸네일 추출 개선이 이미 변환된 원고에도 반영되게).
-CONVERTER_VERSION = 3
+CONVERTER_VERSION = 4
 
 
 def _fingerprint(unit: Path) -> str:

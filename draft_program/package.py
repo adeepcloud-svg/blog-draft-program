@@ -1,18 +1,25 @@
 """원고 패키지 로딩과 검증.
 
+노을이는 지금 쓰던 형식 그대로 쓰면 된다. 어떤 형식으로 와도
+프로그램이 내부 마크다운으로 변환해 처리한다 (convert.py).
+
 글 1편 = 폴더 1개. 기본 형식은 post.md + meta.yaml + 이미지지만,
 티스토리 원고처럼 마크다운 파일 하나로 오는 경우도 받는다
 (2026-12-18 실사용: 2026-12-25_낙찰해적단_2 검증 실패 —
 post.md 없음 / blog 값이 '낙찰해적단 (0bbang2.tistory.com)' /
 thumbnail 항목 없음으로 3건 중단).
 
-받아주는 형태:
-- 본문 파일명이 post.md가 아니어도 된다. 폴더 안 .md/.markdown 중
-  안내 문서가 아닌 가장 큰 파일을 본문으로 쓴다.
-- 마크다운 맨 앞 YAML front matter(--- ... ---)를 meta로 읽는다.
-  meta.yaml이 있으면 meta.yaml이 우선한다.
-- meta.yaml이 없어도 front matter·폴더명·본문 첫 제목에서
-  blog/title을 채운다.
+받아주는 형태 (노을이는 지금 형식 그대로 쓰면 된다):
+- 본문 파일명이 post.md가 아니어도 된다. 마크다운·docx·txt·html
+  중 안내 문서가 아닌 파일을 골라 내부 마크다운으로 변환한다.
+  하위 폴더에 묶여 있어도 찾는다.
+- 원고 맨 위 머리말(블로그:/제목:/카테고리:/태그:/썸네일 문구:)과
+  발행 안내 문서, 마크다운 front matter를 meta로 읽는다.
+  우선순위: meta.yaml(yml/json) > front matter > 머리말 > 안내 문서.
+- meta가 없어도 머리말·안내 문서·폴더명·본문 첫 제목에서
+  blog/title/category/tags를 채운다 (추정한 값은 경고로 남긴다).
+- [이미지1] 자리표시와, 본문에 표시 안 된 본문 이미지는
+  프로그램이 본문에 배치한다.
 - blog 값은 영문 키(nakchal 등)뿐 아니라 한글 블로그명·도메인
   (낙찰해적단, 0bbang2.tistory.com 등)도 정규화한다. 값이 없거나
   못 읽으면 폴더명에서 자동 감지한다.
@@ -21,14 +28,21 @@ thumbnail 항목 없음으로 3건 중단).
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
+from .convert import (DOC_EXTS, document_to_markdown, insert_images,
+                      is_guide_name, normalize_image_placeholders,
+                      parse_guide, parse_inline_meta, read_text_file)
 from .keyword_opt import KeywordReport, analyze_keywords
-from .markdown_parse import clean_title, split_title_lines
+from .markdown_parse import (clean_title, is_internal_meta, merge_related,
+                             parse_post, sanitize_tags, split_title_lines)
 from .shopping import validate_shopping
 
 BLOGS = {
@@ -54,8 +68,7 @@ _BLOG_ALIASES = {
     "wondercode": ("원더코드", "wondercode", "adeepcloud"),
 }
 
-_GUIDE_KEYWORDS = ("안내", "가이드", "guide", "발행안내", "썸네일문구",
-                   "클립안내", "설명서", "readme")
+# 안내 문서 판정은 convert.is_guide_name 공유
 
 
 def _norm_blog_text(text: str) -> str:
@@ -93,17 +106,110 @@ def find_post_file(root: str | Path) -> Path | None:
     post = root / "post.md"
     if post.is_file():
         return post
-    cands = []
-    for p in root.iterdir():
-        if not p.is_file() or p.suffix.lower() not in (".md", ".markdown"):
-            continue
-        stem = p.stem.lower().replace(" ", "").replace("_", "")
-        if any(k in stem for k in _GUIDE_KEYWORDS):
-            continue
-        cands.append(p)
+    cands = [p for p in root.iterdir()
+             if p.is_file() and p.suffix.lower() in (".md", ".markdown")
+             and not is_guide_name(p)]
     if not cands:
         return None
     return max(cands, key=lambda p: p.stat().st_size)
+
+
+# 원고 파일 우선순위: 마크다운 > docx > txt > html.
+# 같은 확장자면 가장 큰 파일 (안내 문서는 제외).
+_MANUSCRIPT_PRIORITY = {".md": 0, ".markdown": 0, ".docx": 1,
+                        ".txt": 2, ".html": 3, ".htm": 3}
+
+
+def find_manuscript_file(root: str | Path) -> Path | None:
+    """어떤 형식의 원고든 찾는다. 폴더에 없으면 바로 아래 하위
+    폴더까지 본다 (원고/이미지가 하위 폴더에 묶여 오는 경우)."""
+    root = Path(root)
+    if not root.is_dir():
+        return None
+    post = root / "post.md"
+    if post.is_file():
+        return post
+
+    def pick(folder: Path) -> Path | None:
+        cands = [p for p in folder.iterdir()
+                 if p.is_file() and p.suffix.lower() in DOC_EXTS
+                 and not is_guide_name(p)
+                 and not p.name.startswith((".", "~$"))]
+        if not cands:
+            return None
+        return min(cands, key=lambda p: (
+            _MANUSCRIPT_PRIORITY.get(p.suffix.lower(), 9),
+            -p.stat().st_size, p.name))
+
+    found = pick(root)
+    if found is not None:
+        return found
+    for sub in sorted(d for d in root.iterdir()
+                      if d.is_dir() and not d.name.startswith((".", "_"))):
+        found = pick(sub)
+        if found is not None:
+            return found
+    return None
+
+
+def _guide_files(root: Path, manuscript: Path | None) -> list[Path]:
+    """폴더 안 발행 안내 문서들 (원고 파일 자체는 제외)."""
+    out = []
+    for folder in {root, manuscript.parent if manuscript else root}:
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.suffix.lower() in DOC_EXTS \
+                    and is_guide_name(p) and p != manuscript \
+                    and p not in out:
+                out.append(p)
+    return out
+
+
+def _body_image_candidates(root: Path,
+                           manuscript: Path | None) -> list[str]:
+    """본문 이미지 후보 파일명 (root 기준 상대경로, 이름순).
+
+    썸네일/대표/클립 커버로 보이는 이미지는 제외한다.
+    """
+    names: list[str] = []
+    folders = [root]
+    if manuscript is not None and manuscript.parent != root:
+        folders.append(manuscript.parent)
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+                continue
+            stem = p.stem.lower()
+            if any(k in stem for k in ("thumb", "썸네일", "대표",
+                                       "cover", "thumbnail",
+                                       "clip_cover")):
+                continue
+            try:
+                rel = p.relative_to(root).as_posix()
+            except ValueError:
+                rel = p.name
+            if rel not in names:
+                names.append(rel)
+    return names
+
+
+def _extract_cache_dir(manuscript: Path) -> Path:
+    """docx 본문 이미지 추출 위치 (동기화 폴더를 더럽히지 않게 임시 폴더).
+
+    원고 경로+수정시각 해시라 같은 원고는 같은 위치를 재사용한다.
+    """
+    try:
+        stamp = manuscript.stat().st_mtime_ns
+    except OSError:
+        stamp = 0
+    key = hashlib.sha256(
+        f"{manuscript.resolve()}|{stamp}".encode()).hexdigest()[:16]
+    dest = Path(tempfile.gettempdir()) / "blog-draft-converted" / key
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
 
 
 def _read_text(path: Path) -> str:
@@ -184,13 +290,67 @@ class Package:
 
 
 def _find_thumb_image(root: Path) -> str | None:
-    """썸네일 원본 후보: thumb/썸네일/대표/cover 이름의 이미지."""
-    for p in sorted(root.iterdir()):
-        if p.is_file() and p.suffix.lower() in IMAGE_EXTS and any(
-                k in p.stem.lower() for k in
-                ("thumb", "썸네일", "대표", "cover", "thumbnail")):
-            return p.name
+    """썸네일 원본 후보: thumb/썸네일/대표/cover 이름의 이미지.
+
+    하위 폴더에 있으면 root 기준 상대경로로 돌려준다.
+    """
+    folders = [root] + sorted(
+        d for d in root.iterdir()
+        if d.is_dir() and not d.name.startswith((".", "_")))
+    for folder in folders:
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS and any(
+                    k in p.stem.lower() for k in
+                    ("thumb", "썸네일", "대표", "cover", "thumbnail")):
+                try:
+                    return p.relative_to(root).as_posix()
+                except ValueError:
+                    return p.name
     return None
+
+
+def _load_meta_file(root: Path, pkg: Package) -> Path | None:
+    """meta.yaml/meta.yml/meta.json 중 있는 것을 읽는다."""
+    for name in ("meta.yaml", "meta.yml", "meta.json"):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            text = read_text_file(path)
+            data = json.loads(text) if name.endswith(".json") \
+                else yaml.safe_load(text)
+            if isinstance(data, dict):
+                pkg.meta = data
+            elif data is not None:
+                pkg.errors.append(
+                    f"{name} 형식이 잘못됐습니다 (최상위가 매핑이 아님).")
+        except Exception as e:
+            pkg.errors.append(f"{name} 파싱 실패: {e}")
+        return path
+    return None
+
+
+def _fill_meta(pkg: Package, extra: dict, source_label: str) -> None:
+    """extra의 값으로 비어 있는 meta 항목만 채운다."""
+    filled = []
+    for key, val in (extra or {}).items():
+        if val in (None, "", [], {}):
+            continue
+        if key == "thumbnail" and isinstance(val, dict):
+            thumb = pkg.meta.get("thumbnail")
+            if not isinstance(thumb, dict) or not thumb.get("lines"):
+                merged = dict(thumb) if isinstance(thumb, dict) else {}
+                merged.update(val)
+                pkg.meta["thumbnail"] = merged
+                filled.append("썸네일 문구")
+            continue
+        if pkg.meta.get(key) in (None, "", [], {}):
+            pkg.meta[key] = val
+            filled.append(key)
+    if filled:
+        pkg.warnings.append(
+            f"{source_label}에서 원고 정보를 채웠습니다: "
+            f"{', '.join(filled)}")
 
 
 def load_package(root: str | Path) -> Package:
@@ -200,51 +360,91 @@ def load_package(root: str | Path) -> Package:
         pkg.errors.append(f"원고 폴더가 없습니다: {root}")
         return pkg
 
-    meta_path = root / "meta.yaml"
-    if meta_path.is_file():
-        try:
-            data = yaml.safe_load(_read_text(meta_path))
-            if isinstance(data, dict):
-                pkg.meta = data
-            elif data is not None:
-                pkg.errors.append("meta.yaml 형식이 잘못됐습니다 (최상위가 매핑이 아님).")
-        except yaml.YAMLError as e:
-            pkg.errors.append(f"meta.yaml 파싱 실패: {e}")
-
-    post_path = find_post_file(root)
-    if post_path is None:
+    meta_path = _load_meta_file(root, pkg)
+    manuscript = find_manuscript_file(root)
+    converted = False
+    if manuscript is None:
         pkg.errors.append(
-            "본문 마크다운 파일이 없습니다. post.md 또는 원고 .md 파일을 "
-            "폴더에 넣어주세요.")
+            "원고 파일을 찾지 못했습니다. 마크다운·docx·txt·html 원고가 "
+            "들어 있는 폴더인지 확인하세요. (.gdoc 바로가기는 본문을 "
+            "읽을 수 없어 docx로 내려받아 넣어주세요)")
     else:
-        if post_path.name != "post.md":
+        if manuscript.name != "post.md":
             pkg.warnings.append(
-                f"post.md가 없어 '{post_path.name}'을 본문으로 읽었습니다.")
-        pkg.post_text = _read_text(post_path)
+                f"'{manuscript.name}'을 원고로 읽었습니다.")
+        try:
+            image_dir = _extract_cache_dir(manuscript) \
+                if manuscript.suffix.lower() == ".docx" else None
+            md, embedded = document_to_markdown(manuscript,
+                                                image_dir=image_dir)
+        except Exception as e:
+            pkg.errors.append(
+                f"원고 변환 실패 ({manuscript.name}): {e}")
+            md, embedded = "", []
+        converted = manuscript.suffix.lower() not in (".md", ".markdown")
+        if converted and md.strip():
+            pkg.warnings.append(
+                f"{manuscript.suffix.lower()} 원고를 마크다운으로 "
+                "변환해 처리합니다.")
+        pkg.post_text = md
+        # docx에서 추출한 본문 이미지는 임시 폴더 절대경로로 가리킨다
+        # (동기화 폴더에 파일을 만들지 않기 위해). 에디터는
+        # pkg.root / 절대경로 = 절대경로라 그대로 첨부할 수 있다.
+        for img in embedded:
+            pkg.post_text = pkg.post_text.replace(
+                f"]({img.name})", f"]({img})")
         front, body = split_front_matter(pkg.post_text)
         if front:
             pkg.post_text = body
-            # meta.yaml 값이 우선, front matter는 빈 항목만 채운다
-            for key, val in front.items():
-                pkg.meta.setdefault(key, val)
-            pkg.warnings.append(
-                "마크다운 front matter에서 원고 정보를 읽었습니다.")
-        if not pkg.post_text.strip():
-            pkg.errors.append(f"본문이 비어 있습니다: {post_path.name}")
+            _fill_meta(pkg, front, "마크다운 front matter")
+        inline, body = parse_inline_meta(pkg.post_text)
+        if inline:
+            pkg.post_text = body
+            _fill_meta(pkg, inline, "원고 머리말")
+        if not pkg.post_text.strip() and not pkg.errors:
+            pkg.errors.append(f"본문이 비어 있습니다: {manuscript.name}")
 
-    if not meta_path.is_file() and pkg.post_text:
+    # 발행 안내 문서에서 제목·썸네일 문구·태그·관련글 보충
+    for guide in _guide_files(root, manuscript):
+        try:
+            gtext, _ = document_to_markdown(guide, normalize=False)
+        except Exception:
+            continue
+        info = parse_guide(gtext)
+        extra: dict = {}
+        if info.get("title"):
+            extra["title"] = info["title"]
+        if info.get("tags"):
+            extra["tags"] = info["tags"]
+        if info.get("thumb_lines"):
+            extra["thumbnail"] = {"lines": info["thumb_lines"]}
+        _fill_meta(pkg, extra, f"안내 문서({guide.name})")
+        if info.get("related"):
+            merged = merge_related(pkg.meta.get("related"),
+                                   info["related"])
+            if merged != (pkg.meta.get("related") or []):
+                pkg.meta["related"] = merged
+                pkg.warnings.append(
+                    f"안내 문서에서 관련글 {len(info['related'])}개를 "
+                    "가져왔습니다.")
+
+    if meta_path is None and pkg.post_text:
         pkg.warnings.append(
-            "meta.yaml이 없어 마크다운·폴더명에서 원고 정보를 채웁니다.")
+            "meta.yaml이 없어 원고·안내 문서·폴더명에서 정보를 채웁니다.")
 
-    # --- blog 정규화·자동 감지 ---
+    # --- blog 정규화·자동 감지 (폴더명 -> 원고 파일명 순) ---
     raw_blog = str(pkg.meta.get("blog", "")).strip()
     blog = normalize_blog(raw_blog)
     if blog is None:
-        blog = infer_blog_from_name(root.name)
-        if blog:
-            pkg.warnings.append(
-                f"blog 값({raw_blog or '없음'})을 폴더명에서 "
-                f"'{blog}'({BLOGS[blog]['name']})로 자동 감지했습니다.")
+        for name in (root.name,
+                     manuscript.name if manuscript else "",
+                     manuscript.parent.name if manuscript else ""):
+            blog = infer_blog_from_name(name)
+            if blog:
+                pkg.warnings.append(
+                    f"blog 값({raw_blog or '없음'})을 '{name}'에서 "
+                    f"'{blog}'({BLOGS[blog]['name']})로 자동 감지했습니다.")
+                break
     elif blog != raw_blog:
         pkg.warnings.append(
             f"blog 값 '{raw_blog}'을 '{blog}'({BLOGS[blog]['name']})로 "
@@ -252,15 +452,62 @@ def load_package(root: str | Path) -> Package:
     if blog:
         pkg.meta["blog"] = blog
 
-    # --- 제목 폴백: 본문 첫 # 제목 ---
+    # --- 제목 폴백: 본문 첫 # 제목 -> 첫 짧은 문단 -> 파일명 ---
     if not pkg.raw_title and pkg.post_text:
         m = re.search(r"^#\s+(.+)$", pkg.post_text, re.M)
         if m:
             pkg.meta["title"] = m.group(1).strip()
             pkg.post_text = pkg.post_text.replace(m.group(0), "", 1).lstrip()
             pkg.warnings.append("제목을 본문 첫 제목에서 가져왔습니다.")
+    if not pkg.raw_title and pkg.post_text:
+        paras = [ln.strip() for ln in pkg.post_text.splitlines()
+                 if ln.strip()]
+        for para in paras[:4]:
+            if is_internal_meta(para) or para.startswith(
+                    ("▲", "!", "|", "#", "-", ">")):
+                continue
+            if len(para) <= 100 and not para.endswith(
+                    ("다.", "요.", "니다.")):
+                pkg.meta["title"] = para
+                pkg.warnings.append(
+                    "제목을 원고 첫 문단에서 가져왔습니다. "
+                    "발행 전 확인하세요.")
+            break
+    if not pkg.raw_title and manuscript is not None:
+        stem = clean_title(manuscript.stem.replace("_", " "))
+        if stem and stem.lower() not in ("post", "원고", "글", "본문"):
+            pkg.meta["title"] = stem
+            pkg.warnings.append(f"제목을 파일명에서 가져왔습니다: {stem}")
 
-    if pkg.meta:
+    # --- 본문 이미지: 자리표시 변환 + 미배치 이미지 배치 ---
+    if pkg.post_text:
+        candidates = _body_image_candidates(root, manuscript)
+        before = pkg.post_text
+        pkg.post_text = normalize_image_placeholders(
+            pkg.post_text, candidates)
+        if pkg.post_text != before:
+            pkg.warnings.append(
+                "이미지 자리표시([이미지1] 등)를 본문 이미지로 바꿨습니다.")
+        referenced = set(pkg.body_images)
+        missing = [n for n in candidates if n not in referenced]
+        # 변환 원고이거나 이미지 표시가 아예 없을 때만 자동 배치한다.
+        # 마크다운 패키지에서 일부러 뺀 이미지까지 넣지 않기 위해.
+        if missing and (converted or not referenced):
+            pkg.post_text = insert_images(pkg.post_text, missing)
+            pkg.warnings.append(
+                f"본문 이미지 {len(missing)}장을 본문에 배치했습니다. "
+                "위치를 확인하세요.")
+
+    # --- 태그 폴백: 제목·소제목 핵심어에서 생성 ---
+    if pkg.post_text and pkg.title and not pkg.meta.get("tags"):
+        tags = sanitize_tags([], pkg.title,
+                             parse_post(pkg.post_text)[0])
+        if tags:
+            pkg.meta["tags"] = tags
+            pkg.warnings.append(
+                "태그를 제목·본문 핵심어에서 만들었습니다. 확인하세요.")
+
+    if pkg.meta or pkg.post_text:
         # 블로그별 스타일 프리셋: 비어 있는 category/topic만 채우고
         # 발행 전 체크리스트를 보관한다 (meta에 있는 값은 덮지 않음).
         from .presets import apply_preset_defaults, load_preset

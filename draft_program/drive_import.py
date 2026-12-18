@@ -15,7 +15,6 @@
 """
 from __future__ import annotations
 
-import html
 import os
 import re
 import shutil
@@ -27,15 +26,24 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from xml.etree import ElementTree as ET
 
 import yaml
 
+from .convert import (DOC_EXTS, GUIDE_KEYWORDS, document_to_markdown,
+                      docx_to_markdown, html_to_markdown, insert_images,
+                      is_guide_name, parse_guide, parse_inline_meta,
+                      read_text_file)
 from .markdown_parse import (clean_blocks, clean_title, extract_related,
                              is_internal_meta,
                              merge_related, parse_post, sanitize_tags,
                              split_title_lines)
-from .package import BLOGS, IMAGE_EXTS, find_post_file, load_package
+from .package import (BLOGS, IMAGE_EXTS, find_manuscript_file,
+                      find_post_file, load_package, normalize_blog)
+
+# 변환 함수들은 convert.py로 옮겼다. 기존 import 경로 유지용 재노출.
+__all__ = ["DOC_EXTS", "GUIDE_KEYWORDS", "document_to_markdown",
+           "docx_to_markdown", "html_to_markdown", "parse_guide",
+           "read_text_file", "split_title_lines"]
 
 LOGIN_URLS = {
     "naver": "https://nid.naver.com/nidlogin.login",
@@ -45,9 +53,6 @@ LOGIN_URLS = {
 LOGIN_LABELS = {"naver": "네이버", "tistory": "티스토리(카카오)",
                 "drive": "구글 드라이브"}
 
-DOC_EXTS = {".docx", ".md", ".markdown", ".txt", ".html", ".htm"}
-GUIDE_KEYWORDS = ("안내", "가이드", "guide", "발행안내", "썸네일문구",
-                  "클립안내", "설명서", "readme")
 BLOG_KEYWORDS = {
     "nakchal": ("낙찰해적단", "해적단", "낙찰", "nakchal", "0bbang2",
                 "bidpirates"),
@@ -254,310 +259,6 @@ def download_drive_link(url: str, dest_dir: Path) -> Path:
     return folder
 
 
-# ---------------------------------------------------------------- 문서 변환
-
-def read_text_file(path: Path) -> str:
-    raw = path.read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "cp949"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", "replace")
-
-
-_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-_R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
-
-
-def docx_to_markdown(path: Path, image_dir: Path | None = None,
-                     ) -> tuple[str, list[Path]]:
-    """docx -> 마크다운. 표·소제목 변환, 본문 이미지는 추출해 자리 표시.
-
-    반환: (마크다운, 추출된 본문 이미지 경로 목록 — 자리표시 순서와 동일)
-    """
-    extracted: list[Path] = []
-    with zipfile.ZipFile(path) as zf:
-        names = set(zf.namelist())
-        rels: dict[str, str] = {}
-        if "word/_rels/document.xml.rels" in names:
-            root = ET.fromstring(zf.read("word/_rels/document.xml.rels"))
-            for rel in root:
-                rels[rel.get("Id", "")] = rel.get("Target", "")
-        doc = ET.fromstring(zf.read("word/document.xml"))
-
-        def para_text(p) -> str:
-            # 하이퍼링크는 [제목](URL)로 보존한다. 예전에는 URL이
-            # 사라져 관련글 링크를 가져올 수 없었다.
-            parts = []
-
-            def walk(node):
-                if node.tag == f"{_W}hyperlink":
-                    text = "".join(t.text or "" for t in node.iter(f"{_W}t"))
-                    target = rels.get(node.get(f"{_R}id", ""), "")
-                    if target.startswith(("http://", "https://")):
-                        parts.append(f"[{text}]({target})"
-                                     if text and text != target else target)
-                    else:
-                        parts.append(text)
-                    return
-                if node.tag == f"{_W}t":
-                    parts.append(node.text or "")
-                elif node.tag == f"{_W}tab":
-                    parts.append(" ")
-                elif node.tag == f"{_W}br":
-                    parts.append("\n")
-                else:
-                    for child in node:
-                        walk(child)
-
-            walk(p)
-            return "".join(parts).strip()
-
-        def para_style(p) -> str:
-            el = p.find(f"{_W}pPr/{_W}pStyle")
-            return el.get(f"{_W}val", "") if el is not None else ""
-
-        def para_images(p) -> list[str]:
-            out = []
-            for blip in p.iter(f"{_A}blip"):
-                rid = blip.get(f"{_R}embed", "")
-                target = rels.get(rid, "")
-                if target:
-                    out.append("word/" + target.lstrip("/") if
-                               not target.startswith("word/") else target)
-            return out
-
-        lines: list[str] = []
-        body = doc.find(f"{_W}body")
-        for child in body if body is not None else []:
-            if child.tag == f"{_W}p":
-                for img in para_images(child):
-                    if image_dir is not None and img in names:
-                        ext = Path(img).suffix.lower() or ".png"
-                        dest = image_dir / f"body_{len(extracted) + 1}{ext}"
-                        image_dir.mkdir(parents=True, exist_ok=True)
-                        dest.write_bytes(zf.read(img))
-                        extracted.append(dest)
-                        lines.append(f"![{dest.stem}]({dest.name})")
-                        lines.append("")
-                text = para_text(child)
-                if not text:
-                    continue
-                style = para_style(child).lower()
-                if "heading1" in style or style == "title":
-                    lines += [f"# {text}", ""]
-                elif "heading" in style:
-                    lines += [f"## {text}", ""]
-                elif style.startswith("list") or text.startswith(("•", "·")):
-                    lines.append(f"- {text.lstrip('•· ')}")
-                else:
-                    lines += [text, ""]
-            elif child.tag == f"{_W}tbl":
-                rows = []
-                for tr in child.findall(f"{_W}tr"):
-                    cells = []
-                    for tc in tr.findall(f"{_W}tc"):
-                        # 셀 안 줄바꿈(<w:br>·문단 나눔)은 공백으로 접어
-                        # 마크다운 표 행이 쪼개지지 않게 한다.
-                        cell = " ".join(
-                            para_text(p).replace("\n", " ")
-                            for p in tc.findall(f"{_W}p"))
-                        cell = re.sub(r"\s+", " ", cell).strip()
-                        cells.append(cell.replace("|", "/"))
-                        # 가로 병합 셀(gridSpan): 차지하는 열 수만큼 빈 셀 추가
-                        span_el = tc.find(f"{_W}tcPr/{_W}gridSpan")
-                        if span_el is not None:
-                            try:
-                                span = int(span_el.get(f"{_W}val", "1"))
-                            except ValueError:
-                                span = 1
-                            cells.extend([""] * max(0, span - 1))
-                    if any(cells):
-                        rows.append(cells)
-                if rows:
-                    width = max(len(r) for r in rows)
-                    rows = [r + [""] * (width - len(r)) for r in rows]
-                    lines.append("| " + " | ".join(rows[0]) + " |")
-                    lines.append("| " + " | ".join(["---"] * width) + " |")
-                    for r in rows[1:]:
-                        lines.append("| " + " | ".join(r) + " |")
-                    lines.append("")
-    md = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() + "\n"
-    return md, extracted
-
-
-def html_to_markdown(text: str) -> str:
-    text = re.sub(r"(?is)<(script|style).*?</\1>", "", text)
-    # 링크 URL 보존 (관련글 등) — 태그 제거 전에 마크다운 링크로 바꾼다
-    text = re.sub(
-        r'(?is)<a\s+[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>',
-        lambda m: f"[{_strip_tags(m.group(2)) or m.group(1)}]({m.group(1)})",
-        text)
-    text = re.sub(r"(?i)<h[12][^>]*>(.*?)</h[12]>",
-                  lambda m: f"\n## {_strip_tags(m.group(1))}\n", text)
-    text = re.sub(r"(?i)<li[^>]*>(.*?)</li>",
-                  lambda m: f"- {_strip_tags(m.group(1))}\n", text)
-    text = re.sub(r"(?i)</(p|div|tr)>", "\n\n", text)
-    text = re.sub(r"(?i)<br[^>]*>", "\n", text)
-    text = _strip_tags(text)
-    return re.sub(r"\n{3,}", "\n\n", html.unescape(text)).strip() + "\n"
-
-
-def _strip_tags(text: str) -> str:
-    return re.sub(r"<[^>]+>", "", text).strip()
-
-
-def document_to_markdown(path: Path, image_dir: Path | None = None,
-                         ) -> tuple[str, list[Path]]:
-    ext = path.suffix.lower()
-    if ext == ".docx":
-        return docx_to_markdown(path, image_dir)
-    text = read_text_file(path)
-    if ext in (".html", ".htm"):
-        return html_to_markdown(text), []
-    return text.strip() + "\n", []
-
-
-# ---------------------------------------------------------------- 안내 문서 파싱
-
-def _clean_line(line: str) -> str:
-    return line.strip().strip("-*•·#>:： ").strip().strip('"“”\'')
-
-
-# 썸네일 문구로 절대 쓰면 안 되는 줄 (안내 문서의 제목·표·다른 섹션).
-# 실사용 사고: "썸네일 문구"가 언급된 줄 뒤의 다음 섹션 제목
-# ("2-5 저장하고 적용하는 순서"), "네이버 클립", 표 머리글
-# ("| 항목 | 내용 |")이 그대로 썸네일에 찍혔다.
-_THUMB_REJECT_EXACT = {
-    "네이버 클립", "클립", "제목", "태그", "해시태그", "카테고리", "주제",
-    "설명", "항목", "내용", "구분", "썸네일", "썸네일 문구", "썸네일 멘트",
-    "발행 안내", "안내", "순서", "저장", "임시저장", "대표 이미지",
-}
-_SECTION_HEADING_RE = re.compile(
-    r"^(?:#{1,6}\s*)?(?:\d+(?:-\d+)+|\d+[.)])\s+\S")  # 2-5 제목 / 1. 제목
-
-
-def _is_thumb_candidate(line: str) -> bool:
-    """썸네일 한 줄로 쓸 수 있는 줄인가 (표·제목·섹션명 제외)."""
-    s = (line or "").strip()
-    if not s or len(s) > 20:
-        return False
-    if "|" in s or s.startswith("#"):        # 마크다운 표/제목
-        return False
-    if re.fullmatch(r"[-:\s]+", s):          # 표 구분선
-        return False
-    if _SECTION_HEADING_RE.match(s):         # 2-5 저장하고… 같은 섹션 제목
-        return False
-    if s in _THUMB_REJECT_EXACT:
-        return False
-    if any(k in s for k in ("썸네일", "문구", "멘트")):
-        return False
-    if re.match(r"(?:제목|태그|해시태그|클립|설명|카테고리|주제)\s*[:：]", s):
-        return False
-    return True
-
-
-def _is_section_boundary(line: str) -> bool:
-    """썸네일 문구 수집 중단 경계 (다음 섹션/표가 시작된 줄)."""
-    s = (line or "").strip()
-    if not s:
-        return False
-    if s.startswith(("#", "|")) or _SECTION_HEADING_RE.match(s):
-        return True
-    if s in _THUMB_REJECT_EXACT:
-        return True
-    return bool(re.match(
-        r"(?:제목|태그|해시태그|클립|설명|카테고리|주제)\s*[:：]", s))
-
-
-def parse_guide(text: str) -> dict:
-    """발행 안내 문서에서 제목·썸네일 문구·태그·클립 정보를 뽑는다."""
-    info: dict = {"title": "", "thumb_lines": [], "tags": [],
-                  "clip_title": "", "clip_hashtags": [], "related": []}
-    lines = [ln.rstrip() for ln in text.splitlines()]
-    for i, ln in enumerate(lines):
-        s = ln.strip()
-        # 표 형식 안내: | 최종 제목 | … | / | 썸네일 문구 A안 | 줄1 / 줄2 |
-        if s.startswith("|"):
-            cells = [_clean_line(c) for c in s.strip("|").split("|")]
-            cells = [c for c in cells if c and not re.fullmatch(r"[-: ]+", c)]
-            if len(cells) >= 2:
-                key, val = cells[0], cells[1]
-                if not info["title"] and re.search(
-                        r"(최종\s*제목|글\s*제목|^제목$|title)", key, re.I):
-                    info["title"] = val
-                if not info["thumb_lines"] and "썸네일" in key and (
-                        "A안" in key or "문구" in key or "멘트" in key):
-                    cands = [_clean_line(c) for c in
-                             re.split(r"/|<br\s*/?>", val) if c.strip()]
-                    cands = [c for c in cands if _is_thumb_candidate(c)][:3]
-                    if len(cands) >= 2:
-                        info["thumb_lines"] = cands
-                if not info["tags"] and re.search(r"(태그|해시태그)", key):
-                    tags = re.findall(r"#?([0-9A-Za-z가-힣_]+)", val)
-                    info["tags"] = [t for t in tags if len(t) > 1][:10]
-        # A안: "줄1 / 줄2 / 줄3" 형태 (썸네일 섹션 안팎 모두)
-        m = re.match(r"(?:[-*•]\s*)?A안(?:\([^)]*\))?\s*[:：]\s*(.+)", s)
-        if m and not info["thumb_lines"]:
-            cands = [_clean_line(c) for c in
-                     re.split(r"/", m.group(1).strip('"“”')) if c.strip()]
-            cands = [c for c in cands if _is_thumb_candidate(c)][:3]
-            if len(cands) >= 2:
-                info["thumb_lines"] = cands
-        m = re.match(r"(?:최종\s*제목|제목|글\s*제목|title)\s*[:：]\s*(.+)", s, re.I)
-        if m and not info["title"]:
-            info["title"] = _clean_line(m.group(1))
-        m = re.match(r"(?:태그|해시태그|tags?)\s*[:：]\s*(.+)", s, re.I)
-        if m:
-            tags = re.findall(r"#?([0-9A-Za-z가-힣_]+)", m.group(1))
-            info["tags"] = [t for t in tags if len(t) > 1][:10]
-        if "썸네일" in s and any(k in s for k in ("문구", "멘트", "텍스트")):
-            # 표 안에 있는 경우: | 썸네일 문구 | 줄1 / 줄2 / 줄3 |
-            cands: list[str] = []
-            if s.startswith("|"):
-                cells = [c.strip() for c in s.strip("|").split("|")]
-                for cell in cells:
-                    if "썸네일" in cell:
-                        continue
-                    cands += [_clean_line(c) for c in
-                              re.split(r"/|<br\s*/?>", cell) if c.strip()]
-            else:
-                # 같은 줄 콜론 뒤, 또는 다음 줄들에서 2~3줄 수집.
-                # 다음 섹션 제목·표가 나오면 그 자리에서 멈춘다
-                # (건너뛰고 계속 모으면 엉뚱한 줄이 썸네일에 찍힌다).
-                after = re.split(r"[:：]", s, maxsplit=1)[1] \
-                    if re.search(r"[:：]", s) else ""
-                cands = [_clean_line(c) for c in re.split(r"[/|]", after)
-                         if c.strip()]
-                j = i + 1
-                while len(cands) < 3 and j < len(lines):
-                    nxt = lines[j].strip()
-                    if not nxt:
-                        j += 1
-                        continue
-                    if _is_section_boundary(nxt):
-                        break
-                    cand = _clean_line(
-                        re.sub(r"^[A-Ca-c]안\s*[:：]?\s*", "", nxt))
-                    cand = re.sub(r"^\d+[.)]\s*", "", cand)
-                    if _is_thumb_candidate(cand):
-                        cands.append(cand)
-                    j += 1
-            cands = [c for c in cands if _is_thumb_candidate(c)][:3]
-            if len(cands) >= 2 and not info["thumb_lines"]:
-                info["thumb_lines"] = cands
-        m = re.match(r"클립\s*제목\s*[:：]\s*(.+)", s)
-        if m:
-            info["clip_title"] = _clean_line(m.group(1))
-    if not info["clip_hashtags"]:
-        info["clip_hashtags"] = re.findall(r"#([0-9A-Za-z가-힣_]+)", text)[:10]
-    # 안내 문서의 관련글 섹션도 가져온다 (제목+URL)
-    _cleaned, info["related"] = extract_related(text)
-    return info
-
-
 def _norm_blog_text(text: str) -> str:
     return re.sub(r"[\s_\-./\\]+", "", str(text).lower())
 
@@ -607,14 +308,33 @@ def _unique_dir(parent: Path, name: str) -> Path:
 # ---------------------------------------------------------------- 가져오기 본체
 
 def _is_package(folder: Path) -> bool:
-    # meta.yaml + 본문 마크다운(post.md 아니어도 됨)이면 패키지다.
-    return (folder / "meta.yaml").is_file() \
+    # meta 파일 + 본문 마크다운(post.md 아니어도 됨)이면 패키지다.
+    # meta + docx/txt 원고는 패키지가 아니라 변환 대상이다
+    # (변환할 때 기존 meta 값을 그대로 존중한다).
+    return any((folder / n).is_file()
+               for n in ("meta.yaml", "meta.yml", "meta.json")) \
         and find_post_file(folder) is not None
 
 
+def _read_existing_meta(unit: Path) -> dict:
+    """원본 폴더에 이미 있는 meta.yaml/yml/json (없으면 {})."""
+    import json as _json
+    for name in ("meta.yaml", "meta.yml", "meta.json"):
+        path = unit / name
+        if not path.is_file():
+            continue
+        try:
+            text = read_text_file(path)
+            data = _json.loads(text) if name.endswith(".json") \
+                else yaml.safe_load(text)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
 def _is_guide(path: Path) -> bool:
-    name = path.stem.lower().replace(" ", "").replace("_", "")
-    return any(k in name for k in GUIDE_KEYWORDS)
+    return is_guide_name(path)
 
 
 def _extract_zip(zip_path: Path, dest: Path) -> Path:
@@ -661,24 +381,28 @@ def _convert_unit(unit: Path, out_root: Path,
                                pkg.blog or blog_hint or "", warnings)
 
     files = [p for p in unit.iterdir() if p.is_file()]
-    docs = sorted([p for p in files if p.suffix.lower() in DOC_EXTS
-                   and not _is_guide(p)],
-                  key=lambda p: (p.suffix.lower() != ".docx", p.name))
+    docs = [p for p in files if p.suffix.lower() in DOC_EXTS
+            and not _is_guide(p)]
     guides = [p for p in files if p.suffix.lower() in DOC_EXTS and _is_guide(p)]
-    if not docs:
+    manuscript = find_manuscript_file(unit)
+    if manuscript is None:
         raise DriveImportError(f"원고 문서를 찾지 못했습니다: {unit}")
-    manuscript = docs[0]
     if len(docs) > 1:
         warnings.append(
             f"문서가 {len(docs)}개라 '{manuscript.name}'을 원고로 썼습니다. "
-            f"나머지: {', '.join(p.name for p in docs[1:])}")
+            f"나머지: {', '.join(p.name for p in docs if p != manuscript)}")
+    # 원본에 meta가 이미 있으면 그 값을 존중한다 (예전에는 meta.yaml +
+    # docx 원고에서 meta를 버리고 기본값으로 다시 만들었다).
+    existing_meta = _read_existing_meta(unit)
+    if existing_meta:
+        warnings.append("원본 meta 파일 값을 그대로 존중했습니다.")
 
     guide_info = {"title": "", "thumb_lines": [], "tags": [],
                   "clip_title": "", "clip_hashtags": [], "related": []}
     guide_texts = []
     for g in guides:
         try:
-            gtext, _ = document_to_markdown(g)
+            gtext, _ = document_to_markdown(g, normalize=False)
         except Exception:
             continue
         guide_texts.append(gtext[:2000])
@@ -689,9 +413,13 @@ def _convert_unit(unit: Path, out_root: Path,
 
     dest = _unique_dir(out_root, "importing")
     md, embedded = document_to_markdown(manuscript, image_dir=dest)
+    inline_meta, md = parse_inline_meta(md)
+    if inline_meta:
+        warnings.append("원고 머리말에서 원고 정보를 읽었습니다.")
 
-    # 제목: 안내 문서 > 본문 첫 제목 > 파일명
-    title = guide_info["title"]
+    # 제목: 기존 meta > 머리말 > 안내 문서 > 본문 첫 제목 > 파일명
+    title = str(existing_meta.get("title") or
+                inline_meta.get("title") or guide_info["title"])
     if not title:
         m = re.search(r"^#\s+(.+)$", md, re.M)
         if m:
@@ -714,10 +442,14 @@ def _convert_unit(unit: Path, out_root: Path,
         warnings.append(f"제목을 파일명에서 가져왔습니다: {title}")
 
     title = clean_title(title)
-    blog = blog_hint or infer_blog(str(unit), title, *guide_texts,
-                                   md[:1000]) or "buyi-canvas"
-    if not blog_hint and not infer_blog(str(unit), title, *guide_texts,
-                                        md[:1000]):
+    blog = blog_hint or normalize_blog(
+        str(existing_meta.get("blog") or inline_meta.get("blog") or "")) \
+        or infer_blog(str(unit), title, *guide_texts,
+                      md[:1000]) or "buyi-canvas"
+    if not blog_hint and not normalize_blog(
+            str(existing_meta.get("blog") or
+                inline_meta.get("blog") or "")) \
+            and not infer_blog(str(unit), title, *guide_texts, md[:1000]):
         warnings.append("블로그를 자동 감지하지 못해 부의 캔버스로 정했습니다. "
                         "meta.yaml의 blog 값을 확인하세요.")
 
@@ -761,10 +493,12 @@ def _convert_unit(unit: Path, out_root: Path,
         name = f"body_{i}{src.suffix.lower()}"
         shutil.copy2(src, dest / name)
         body_names.append(name)
+    from .convert import normalize_image_placeholders
+    md = normalize_image_placeholders(md, body_names)
     referenced = set(re.findall(r"!\[[^\]]*\]\(([^)]+)\)", md))
     missing = [n for n in body_names if n not in referenced]
     if missing:
-        md = _insert_images(md, missing)
+        md = insert_images(md, missing)
         warnings.append(f"본문 이미지 {len(missing)}장을 본문에 배치했습니다. "
                         "위치를 확인하세요.")
 
@@ -772,23 +506,33 @@ def _convert_unit(unit: Path, out_root: Path,
     if not md.strip():
         raise DriveImportError(f"원고 본문이 비어 있습니다: {manuscript.name}")
 
-    lines = guide_info["thumb_lines"]
+    _existing_thumb = existing_meta.get("thumbnail") or {}
+    _inline_thumb = inline_meta.get("thumbnail") or {}
+    lines = (_existing_thumb.get("lines") if isinstance(
+        _existing_thumb, dict) else None) or _inline_thumb.get("lines") \
+        or guide_info["thumb_lines"]
     if not lines:
         lines = split_title_lines(title)
-        warnings.append("안내 문서에서 썸네일 문구를 찾지 못해 제목을 나눠 "
+        warnings.append("썸네일 문구를 찾지 못해 제목을 나눠 "
                         f"넣었습니다: {lines} — 꼭 확인/수정하세요.")
     highlight = next((ln for ln in lines if re.search(r"\d", ln)),
                      lines[len(lines) // 2])
 
     _blocks_for_tags, _ = parse_post(md)
-    tags = sanitize_tags(guide_info["tags"], title, _blocks_for_tags)
-    if not guide_info["tags"]:
+    _raw_tags = existing_meta.get("tags") or inline_meta.get("tags") \
+        or guide_info["tags"]
+    if isinstance(_raw_tags, str):
+        _raw_tags = [t.strip() for t in re.split(r"[,\s]+", _raw_tags)
+                     if t.strip()]
+    tags = sanitize_tags(_raw_tags, title, _blocks_for_tags)
+    if not _raw_tags:
         warnings.append("태그를 제목·본문 핵심어에서 만들었습니다. 확인하세요.")
 
     # 관련글: 본문 끝 섹션 + 안내 문서에서 뽑아 meta로 옮기고,
     # 본문에서는 섹션을 제거한다 (날 URL 문단으로 입력되는 사고 방지).
     md, body_related = extract_related(md)
-    related = merge_related(body_related, guide_info.get("related"))
+    related = merge_related(existing_meta.get("related"), body_related,
+                            guide_info.get("related"))
     if related:
         warnings.append(f"관련글 {len(related)}개를 링크로 가져왔습니다: "
                         + ", ".join(r["title"] for r in related))
@@ -825,6 +569,22 @@ def _convert_unit(unit: Path, out_root: Path,
         "thumbnail": {"image": thumb_name, "lines": lines,
                       "highlight": highlight, "position": "left"},
     }
+    # 기존 meta의 나머지 항목(category/topic/publish_date/keywords/
+    # shopping 등)은 그대로 살린다. blog/title/tags/thumbnail은
+    # 위에서 정한 최종값이 이긴다 (썸네일 이미지는 복사본 이름).
+    for _k, _v in existing_meta.items():
+        if _v in (None, "", [], {}):
+            continue
+        # category/topic은 기본값보다 기존 meta가 이긴다
+        if _k not in meta or _k in ("category", "topic"):
+            meta[_k] = _v
+    for _k in ("category", "topic", "publish_date"):
+        if inline_meta.get(_k):
+            meta[_k] = inline_meta[_k]
+    if isinstance(_existing_thumb, dict):
+        for _k in ("highlight", "position"):
+            if _existing_thumb.get(_k):
+                meta["thumbnail"][_k] = _existing_thumb[_k]
     clip_src = next((p for p in files if p.suffix.lower() == ".mp4"), None)
     if clip_src is not None and BLOGS.get(blog, {}).get("platform") == "naver":
         shutil.copy2(clip_src, dest / "clip.mp4")
@@ -872,25 +632,6 @@ def _convert_unit(unit: Path, out_root: Path,
         f"원본: {unit}\n블로그: {blog}\n제목: {title}\n\n"
         + "\n".join(f"- {w}" for w in warnings) + "\n", encoding="utf-8")
     return ImportedPackage(final, title, blog, warnings)
-
-
-def _insert_images(md: str, names: list[str]) -> str:
-    """이미지를 소제목 뒤에 나눠 배치 (소제목이 없으면 글 끝에)."""
-    blocks = re.split(r"\n(?=## )", md.strip())
-    if len(blocks) <= 1:
-        tail = "\n\n".join(f"![{Path(n).stem}]({n})" for n in names)
-        return md.strip() + "\n\n" + tail + "\n"
-    out = [blocks[0]]
-    per = max(1, len(names) // max(1, len(blocks) - 1))
-    idx = 0
-    for block in blocks[1:]:
-        out.append(block)
-        for name in names[idx:idx + per]:
-            out.append(f"![{Path(name).stem}]({name})")
-        idx += per
-    for name in names[idx:]:
-        out.append(f"![{Path(name).stem}]({name})")
-    return "\n\n".join(b.strip() for b in out if b.strip()) + "\n"
 
 
 def _make_blank_thumb(path: Path, blog: str) -> None:
