@@ -1,6 +1,6 @@
 {
-  "version": "2.0.6",
-  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.6/blog-draft-program.exe",
+  "version": "2.0.7",
+  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.7/blog-draft-program.exe",
   "sha256": "",
-  "notes": "썸네일 긴 멘트 자동 줄바꿈·폰트 축소 (중단 없이 생성)"
+  "notes": "네이버 표 붙여넣기 수정: TSV 제거, 단순 HTML 재시도, 텍스트 오염 시 Ctrl+Z 복구 후 셀 입력 폴백"
 }

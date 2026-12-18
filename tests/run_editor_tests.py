@@ -362,23 +362,38 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
 
     def do_paste():
         html_text = pending.pop("html", "")
-        if paste == "ok":
-            import re as _re
-            cell_texts = _re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>",
-                                     html_text)
-            n_cols = html_text.split("</tr>")[0].count("<th")
+        import re as _re
+        cell_texts = _re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", html_text)
+
+        def make_table():
+            first_row = html_text.split("</tr>")[0]
+            n_cols = len(_re.findall(r"<t[hd][ >]", first_row))
             state["cols"] = n_cols
             state["rows"] = len(cell_texts) // n_cols
             for t in cell_texts:
                 page.elements.append(el(t, selectors={".se-table td"}))
             sync(page)
+
+        def contaminate():  # 표 변환 거부 -> 셀 텍스트만 본문에 박힘
+            chunk = "\n".join(cell_texts)
+            page.typed_text += chunk
+            pending["chunk"] = chunk
+
+        if paste == "ok":
+            make_table()
+        elif paste == "simple_ok":
+            # 스타일 HTML(th/StartFragment)은 거부, 단순 HTML만 표로 변환
+            if "<th" in html_text or "StartFragment" in html_text:
+                contaminate()
+            else:
+                make_table()
         elif paste == "wrong":  # 붙여넣었는데 3x3으로 깨져 들어감
             state["rows"], state["cols"] = 3, 3
             for _ in range(9):
                 page.elements.append(el(selectors={".se-table td"}))
             sync(page)
         elif paste == "text":  # 표가 아닌 텍스트로 박힘
-            page.typed_text += pending.get("tsv", "")
+            contaminate()
 
     def fake_evaluate(js, arg=None):
         if "navigator.clipboard.write" in js:
@@ -416,8 +431,12 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
 
     def press_paste(key):
         orig_press_paste(key)
-        if key == "Control+v" and pending:
+        if key == "Control+v" and "html" in pending:
             do_paste()
+        elif key == "Control+z" and pending.get("chunk"):
+            # 텍스트로 박힌 붙여넣기를 되돌리는 에디터 undo 흉내
+            page.typed_text = page.typed_text.replace(
+                pending.pop("chunk"), "", 1)
     page.keyboard.press = press_paste
     if edge_handle:
         def handle_click(x, y):
@@ -503,14 +522,32 @@ try:
 except DraftAbort:
     check("표 붙여넣기 셀 수 불일치 시 중단(깨진 표 저장 방지)", True)
 
+# 실사용 회귀 (2026-12-18): 붙여넣기가 텍스트로 박혀도 Ctrl+Z로
+# 되돌리고 표 버튼+셀 입력으로 폴백해야 한다 (전체 중단 금지).
 page, state = table_page(with_add_row=False, paste="text",
                          with_table_button=False)
 try:
     naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
                               log_tmp())
-    check("표 붙여넣기가 텍스트로 박히면 중단", False)
-except DraftAbort:
-    check("표 붙여넣기가 텍스트로 박히면 중단", True)
+    check("표 텍스트 오염+표 버튼 없음: 중단", False)
+except DraftAbort as e:
+    check("표 텍스트 오염+표 버튼 없음: 본문 복구 후 중단",
+          "삽입 컨트롤" in str(e) and "r0c0" not in page.typed_text)
+
+page, state = table_page(with_add_row=True, paste="text",
+                         with_table_button=True)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 텍스트 오염: undo 후 표 버튼+셀 입력 폴백 (중복 없음)",
+      state == {"rows": 8, "cols": 3}
+      and page.typed_text.count("r0c0") == 1
+      and page.typed_text.count("r7c2") == 1)
+
+page, state = table_page(with_add_row=False, paste="simple_ok",
+                         with_table_button=False)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 스타일 HTML 거부 시 단순 HTML 재시도로 표 생성",
+      state == {"rows": 8, "cols": 3}
+      and "r0c0" not in page.typed_text)
 
 # 붙여넣기 1순위: 표 버튼이 있어도 붙여넣기가 되면 버튼을 누르지 않는다
 page, state = table_page(with_add_row=False, paste="ok",
