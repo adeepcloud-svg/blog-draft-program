@@ -1,0 +1,808 @@
+"""에디터/클립/통계/계획 통합 테스트 (오프라인 가짜 페이지).
+
+실제 네이버/티스토리에 붙지 않는다. 검증 대상:
+- 발행/공개 클릭 차단, 임시저장만 클릭
+- 계정 불일치·캡챠·이미지 미증가·AI 토글 OFF 중단
+- 네이버/티스토리/클립 정상 흐름 (가짜 화면)
+- 4개 블로그 계획 + 클립 단계, 통계 집계·대시보드, HTML 이스케이프
+실행: python tests/run_editor_tests.py
+"""
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent))
+time.sleep = lambda *_: None  # pace 무력화 (테스트 속도)
+
+from fake_page import FakePage  # noqa: E402
+from draft_program.browser_common import (DraftAbort, RunLog,  # noqa: E402
+                                         assert_click_allowed)
+from draft_program.package import load_package  # noqa: E402
+from draft_program.plan import build_full_plan  # noqa: E402
+
+ROOT = Path(__file__).parent.parent
+passed = 0
+
+
+def check(name, cond):
+    global passed
+    assert cond, f"실패: {name}"
+    passed += 1
+    print(f"  ✓ {name}")
+
+
+def el(text="", selectors=(), **kw):
+    d = {"text": text, "selectors": set(selectors)}
+    d.update(kw)
+    return d
+
+
+def log_tmp():
+    return RunLog(Path(tempfile.mkdtemp()), "test")
+
+
+# ---------- 발행 차단 ----------
+for forbidden in ("발행", "공개", "게시하기", "완료", "지금 발행하기"):
+    try:
+        assert_click_allowed(forbidden)
+        check(f"금지 클릭 차단: {forbidden}", False)
+    except DraftAbort:
+        check(f"금지 클릭 차단: {forbidden}", True)
+assert_click_allowed("임시저장")
+check("임시저장 클릭 허용", True)
+
+# ---------- 4개 블로그 계획 ----------
+for blog in ("buyi-canvas", "wondercode", "nakchal", "body-revive"):
+    plan = build_full_plan(load_package(ROOT / "samples" / blog))
+    check(f"{blog} 계획: 발행 단계 없음+임시저장 있음",
+          "save_draft" in plan.kinds()
+          and not any("publish" in k for k in plan.kinds()))
+
+# ---------- 네이버 정상 흐름 ----------
+from draft_program import naver_editor  # noqa: E402
+
+pkg = load_package(ROOT / "samples" / "buyi-canvas")
+
+
+def naver_page(account="kyoungh010", body_extra=""):
+    def add_table(page):
+        page.table_blocks += 1
+        page._sync_counts()
+        for _ in range(4):  # 샘플 표 2행×2열
+            page.elements.append(el(selectors={".se-table td"}))
+    elements = [
+        el(selectors={".se-title-text"}),
+        el(selectors={".se-main-container"}),
+        el(selectors={".se-image"}, count_source="images", _count=0),
+        el(selectors={".se-table"}, count_source="tables", _count=0),
+        el(selectors={"input[type='file'][accept*='image']"}),
+        el("확인", on_click=add_table),
+        el(selectors={"input[placeholder*='행']"}),
+        el(selectors={"input[placeholder*='열']"}),
+        el(selectors={"button[aria-label*='표']"}),
+        # 카테고리·주제·태그는 발행 설정 패널 안에만 있다 (실화면 확인).
+        # 상단 publish_btn은 패널만 열고, confirm_btn이 최종 발행이다.
+        el(selectors={"button[class*='publish_btn']"},
+           on_click=lambda page: [e.update(visible=True)
+                                  for e in page.elements
+                                  if e.get("panel")]),
+        el(selectors={"button[class*='selectbox_button']"},
+           text="카테고리 선택", visible=False, panel=True),
+        el(selectors={"button[class*='selectbox_button']"},
+           text="주제 선택", visible=False, panel=True),
+        el(pkg.meta["category"],
+           selectors={"[class*='selectbox'] li"}, visible=False, panel=True),
+        el(pkg.meta["topic"],
+           selectors={"[class*='selectbox'] li"}, visible=False, panel=True),
+        el(selectors={"input[placeholder*='태그']"},
+           visible=False, panel=True),
+        el("발행", selectors={"button[class*='confirm_btn']"},
+           visible=False, panel=True),
+        el(selectors={"button[aria-label*='닫기']"},
+           visible=False, panel=True,
+           on_click=lambda page: [e.update(visible=False)
+                                  for e in page.elements
+                                  if e.get("panel")]),
+        el(selectors={"button[class*='save_btn']"}),
+        el("임시저장"),
+    ]
+    return FakePage(body=f"{account} {pkg.title} {body_extra}",
+                    elements=elements)
+
+
+page = naver_page()
+result = naver_editor.save_naver_draft(page, pkg, log_tmp())
+check("네이버 임시저장 완료(가짜 화면)", result["status"].startswith("saved"))
+check("네이버: 패널 열어 설정 후 닫고 임시저장, 최종 발행 미클릭",
+      "button[class*='publish_btn']" in page.clicks
+      and "button[aria-label*='닫기']" in page.clicks
+      and "button[class*='save_btn']" in page.clicks
+      and "발행" not in page.clicks
+      and page.clicks.index("button[aria-label*='닫기']")
+      < page.clicks.index("button[class*='save_btn']"))
+check("네이버: 패널 카테고리·주제 옵션 클릭",
+      pkg.meta["category"] in page.clicks
+      and pkg.meta["topic"] in page.clicks)
+
+# 카테고리 이름이 잘린 meta (실사용 사고: meta '생활 경제' vs 실제
+# '생활 경제 팔렛트') — 접두 일치 유일 후보를 골라 중단 없이 저장한다
+import copy as _copy
+pkg_short = _copy.deepcopy(pkg)
+pkg_short.meta["category"] = "생활 경제"
+page = naver_page()
+_log = log_tmp()
+result = naver_editor.save_naver_draft(page, pkg_short, _log)
+check("네이버: 잘린 카테고리명 접두 일치로 선택+저장",
+      result["status"].startswith("saved")
+      and "생활 경제 팔렛트" in page.clicks
+      and any("생활 경제 팔렛트" in w for w in _log.data["warnings"])
+      and "발행" not in page.clicks)
+
+# 카테고리가 아예 없으면 중단하지 않고 경고+체크리스트 후 임시저장한다
+pkg_none = _copy.deepcopy(pkg)
+pkg_none.meta["category"] = "없는 카테고리xyz"
+page = naver_page()
+_log = log_tmp()
+result = naver_editor.save_naver_draft(page, pkg_none, _log)
+check("네이버: 카테고리 없어도 경고 후 임시저장 진행",
+      result["status"].startswith("saved")
+      and "button[class*='save_btn']" in page.clicks
+      and any("카테고리 직접 설정" in c for c in _log.data["checklist"])
+      and "발행" not in page.clicks)
+
+# 가져오기 기본 카테고리는 실제 블로그 카테고리 이름 그대로 (잘림 방지)
+from draft_program.drive_import import BLOG_DEFAULTS
+check("기본 카테고리 실제 이름과 일치",
+      BLOG_DEFAULTS["buyi-canvas"]["category"] == "생활 경제 팔렛트"
+      and BLOG_DEFAULTS["nakchal"]["category"] == "부동산"
+      and BLOG_DEFAULTS["body-revive"]["category"] == "해부학")
+
+# 발행 패널이 안 열리면 중단하고 임시저장도 하지 않는다
+page = naver_page()
+for e in page.elements:
+    if "button[class*='publish_btn']" in e["selectors"]:
+        e["on_click"] = lambda page: None
+try:
+    naver_editor.save_naver_draft(page, pkg, log_tmp())
+    check("네이버: 발행 패널 안 열리면 중단", False)
+except DraftAbort as e:
+    check("네이버: 발행 패널 안 열리면 중단",
+          "패널이 열리지 않아" in str(e)
+          and "button[class*='save_btn']" not in page.clicks
+          and "발행" not in page.clicks)
+check("네이버: 대표+본문 이미지 2장 첨부", len(page.uploaded) == 2)
+
+# 계정 불일치 중단
+try:
+    naver_editor.save_naver_draft(naver_page(account="adeepcloud"), pkg, log_tmp())
+    check("네이버 계정 불일치 중단", False)
+except DraftAbort:
+    check("네이버 계정 불일치 중단", True)
+
+# 계정 아이디가 화면에 없어도 에디터가 열리면 통과 (실사용 회귀 방지:
+# 스마트에디터에는 kyoungh010이 표시되지 않아 예전 방식은 항상 실패했다)
+page = naver_page(account="")
+result = naver_editor.save_naver_draft(page, pkg, log_tmp())
+check("네이버: 아이디 미표시여도 에디터 진입으로 통과",
+      result["status"].startswith("saved"))
+
+# 로그인 페이지로 튕기면 중단 (로그인 후 창 안 닫고 재실행 안내)
+page = naver_page(account="")
+page.goto = lambda url: setattr(page, "url",
+                               "https://nid.naver.com/nidlogin.login")
+try:
+    naver_editor.save_naver_draft(page, pkg, log_tmp())
+    check("네이버 로그인 튕김 중단", False)
+except DraftAbort as e:
+    check("네이버 로그인 튕김 중단", "④ 임시저장 실행을 다시" in str(e))
+
+# 권한 없음 문구면 중단
+try:
+    naver_editor.save_naver_draft(
+        naver_page(account="", body_extra="권한이 없습니다"), pkg, log_tmp())
+    check("네이버 권한 없음 중단", False)
+except DraftAbort:
+    check("네이버 권한 없음 중단", True)
+
+# 캡챠 중단
+try:
+    naver_editor.save_naver_draft(
+        naver_page(body_extra="자동입력 방지"), pkg, log_tmp())
+    check("네이버 캡챠 중단", False)
+except DraftAbort:
+    check("네이버 캡챠 중단", True)
+
+# 이어쓰기 안내창: '취소'를 눌러 새 글로 시작한다 ('확인'은 이전 글
+# 이어쓰기라 절대 누르지 않음 — 실사용 확인)
+page = naver_page(body_extra="작성 중인 글이 있습니다")
+page.elements.append(el("확인"))
+page.elements.append(el(
+    "취소", selectors={"[role='dialog'] button"},
+    on_click=lambda pg: setattr(pg, "body", pg.body.replace(
+        "작성 중인 글이 있습니다", ""))))
+result = naver_editor.save_naver_draft(page, pkg, log_tmp())
+check("네이버 이어쓰기 창: 취소 눌러 새 글로 저장",
+      result["status"].startswith("saved")
+      and "취소" in page.clicks and "발행" not in page.clicks)
+# 팝업만 있는 화면에서는 확인을 절대 누르지 않는다
+_popup = FakePage(body="작성 중인 글이 있습니다", elements=[
+    el("확인"), el("취소", on_click=lambda pg: setattr(pg, "body", ""))])
+naver_editor._dismiss_continue_popup(_popup, log_tmp())
+check("이어쓰기 창: 취소만 클릭, 확인 미클릭",
+      _popup.clicks == ["취소"])
+
+# 이어쓰기 창인데 취소 버튼이 없으면 이전 글 입력 방지를 위해 중단
+page = naver_page(body_extra="작성 중인 글이 있습니다")
+try:
+    naver_editor.save_naver_draft(page, pkg, log_tmp())
+    check("네이버 이어쓰기 창: 취소 없으면 중단", False)
+except DraftAbort as e:
+    check("네이버 이어쓰기 창: 취소 없으면 중단",
+          "취소" in str(e)
+          and "button[class*='save_btn']" not in page.clicks)
+
+# 관련글: 본문 끝 섹션(제목 불릿+URL 문단)을 뽑아 링크로 넣는다.
+# 이미 가져온 원고 폴더를 다시 실행해도 동작해야 한다.
+pkg_rel = _copy.deepcopy(pkg)
+pkg_rel.post_text = pkg.post_text + (
+    "\n\n관련 글\n"
+    "- 청년미래적금 총정리\n"
+    "https://blog.naver.com/bbanghoon2/224512604932\n"
+    "- [청년도약계좌 만기](https://blog.naver.com/bbanghoon2/224514324987)\n")
+page = naver_page()
+_log = log_tmp()
+result = naver_editor.save_naver_draft(page, pkg_rel, _log)
+check("네이버 관련글: 제목+URL이 본문에 들어감",
+      result["status"].startswith("saved")
+      and "청년미래적금 총정리" in page.typed_text
+      and "224512604932" in page.typed_text
+      and "청년도약계좌 만기" in page.typed_text
+      and "224514324987" in page.typed_text
+      and _log.data["steps_done"].count("related_link") >= 2)
+plan_rel = build_full_plan(pkg_rel)
+check("계획: 관련글 단계 있음, 날 URL 문단 단계 없음",
+      plan_rel.kinds().count("related_link") >= 2
+      and not any(s.kind == "paragraph" and "224512604932" in s.detail
+                  for s in plan_rel.steps))
+
+# 관련글 추출 단위 (안내문서/본문 공통)
+from draft_program.markdown_parse import extract_related
+_cleaned, _rel = extract_related(
+    "본문\n\n관련 글\n- 제목 A\nhttps://example.com/a\n\n"
+    "![body_1](body_1.png)\n")
+check("관련글 추출: 섹션 제거, 뒤 이미지 유지",
+      _rel == [{"title": "제목 A", "url": "https://example.com/a"}]
+      and "관련 글" not in _cleaned and "body_1.png" in _cleaned)
+
+# 이미지 첨부해도 블록 안 생기면 중단 (재첨부 없음)
+page = naver_page()
+page.upload_adds_image = False
+try:
+    naver_editor.save_naver_draft(page, pkg, log_tmp())
+    check("네이버 이미지 미증가 중단", False)
+except DraftAbort:
+    check("네이버 이미지 미증가 중단", True)
+check("이미지 실패 시 재첨부 반복 없음", len(page.uploaded) == 1)
+
+# ---------- 표 크기 조정 (실사용 사고 회귀) ----------
+# 스마트에디터는 표 버튼을 누르면 기본 3×3(9칸)이 바로 들어간다.
+# 원고 8행×3열(24칸)이면 예전 코드는 셀 수 불일치로 중단했다.
+from draft_program.markdown_parse import Block  # noqa: E402
+
+
+def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
+               context_menu=False, edge_handle=False, paste=None,
+               with_table_button=True):
+    state = {"rows": 0, "cols": 0}
+
+    def cells(page):
+        return [e for e in page.elements
+                if ".se-table td" in e.get("selectors", set())]
+
+    def sync(page):
+        page.table_blocks = 1 if state["rows"] else 0
+        page._sync_counts()
+
+    def insert_default(page):  # 표 버튼 -> 기본 3×3
+        state["rows"], state["cols"] = 3, 3
+        for _ in range(9):
+            page.elements.append(el(selectors={".se-table td"},
+                                    on_right_click=show_menu))
+        sync(page)
+
+    def show_menu(page):
+        for e in page.elements:
+            if e["text"] == "아래에 행 추가":
+                e["visible"] = True
+
+    def add_row(page):
+        state["rows"] += 1
+        for _ in range(state["cols"]):
+            page.elements.append(el(selectors={".se-table td"},
+                                    on_right_click=show_menu))
+        for e in page.elements:
+            if e["text"] == "아래에 행 추가":
+                e["visible"] = False
+        sync(page)
+
+    def del_row(page):
+        state["rows"] -= 1
+        for e in cells(page)[-state["cols"]:]:
+            page.elements.remove(e)
+        sync(page)
+
+    def del_col(page):
+        state["cols"] -= 1
+        for e in cells(page)[-state["rows"]:]:
+            page.elements.remove(e)
+        sync(page)
+
+    elements = [
+        el(selectors={".se-main-container"}),
+        el(selectors={".se-table"}, count_source="tables", _count=0),
+    ]
+    if with_table_button:
+        elements.append(el(selectors={"button[aria-label*='표']"},
+                           on_click=insert_default))
+    if with_add_row:
+        elements.append(el(selectors={"button[aria-label*='행 추가']"},
+                           on_click=add_row))
+    if with_del:
+        elements.append(el(selectors={"button[aria-label*='행 삭제']"},
+                           on_click=del_row))
+        elements.append(el(selectors={"button[aria-label*='열 삭제']"},
+                           on_click=del_col))
+    if context_menu:
+        elements.append(el("아래에 행 추가", visible=False,
+                           on_click=add_row))
+    page = FakePage(body="kyoungh010", elements=elements)
+    pending = {}
+
+    def do_paste():
+        html_text = pending.pop("html", "")
+        if paste == "ok":
+            import re as _re
+            cell_texts = _re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>",
+                                     html_text)
+            n_cols = html_text.split("</tr>")[0].count("<th")
+            state["cols"] = n_cols
+            state["rows"] = len(cell_texts) // n_cols
+            for t in cell_texts:
+                page.elements.append(el(t, selectors={".se-table td"}))
+            sync(page)
+        elif paste == "wrong":  # 붙여넣었는데 3x3으로 깨져 들어감
+            state["rows"], state["cols"] = 3, 3
+            for _ in range(9):
+                page.elements.append(el(selectors={".se-table td"}))
+            sync(page)
+        elif paste == "text":  # 표가 아닌 텍스트로 박힘
+            page.typed_text += pending.get("tsv", "")
+
+    def fake_evaluate(js, arg=None):
+        if "navigator.clipboard.write" in js:
+            if paste is None:
+                return False
+            pending.update(arg or {})
+            return True
+        if "ClipboardEvent" in js:
+            return False  # 합성 이벤트는 안 먹는 화면 흉내
+        if "closest('.se-table')" in js:  # 커서 이동
+            return True
+        if "rowBounds" in js:  # 표 기하 (행 높이 100, 열 너비 200)
+            if not edge_handle or not state["rows"]:
+                return None
+            rows_n, cols_n = state["rows"], state["cols"]
+            return {"x": 100, "y": 100, "width": 200 * cols_n,
+                    "height": 100 * rows_n, "right": 100 + 200 * cols_n,
+                    "bottom": 100 + 100 * rows_n,
+                    "rowBounds": [100 + 100 * (i + 1)
+                                  for i in range(rows_n)],
+                    "colBounds": [100 + 200 * (i + 1)
+                                  for i in range(cols_n)],
+                    "rows": rows_n, "cols": cols_n}
+        if "[class*=add]" in js:  # 핸들 DOM 후보 없음 -> 좌표 폴백
+            return []
+        if "slice(0, 120)" in js:  # 실패 진단 덤프
+            return []
+        if "td.innerText" in js:  # 마지막 표 셀 텍스트
+            return [e["text"] for e in cells(page)]
+        return ({"rows": state["rows"], "cols": state["cols"],
+                 "cells": state["rows"] * state["cols"]}
+                if state["rows"] else None)
+    page.evaluate = fake_evaluate
+    orig_press_paste = page.keyboard.press
+
+    def press_paste(key):
+        orig_press_paste(key)
+        if key == "Control+v" and pending:
+            do_paste()
+    page.keyboard.press = press_paste
+    if edge_handle:
+        def handle_click(x, y):
+            # 실측: 왼쪽 경계 + 버튼, 맨 아래 +를 누르면 행 추가
+            bottom = 100 + 100 * state["rows"]
+            if x < 100 and abs(y - bottom) <= 2 and state["rows"] < 8:
+                add_row(page)
+        page.on_mouse_click = handle_click
+    if tab_adds_row:
+        orig_press = page.keyboard.press  # paste 래핑 위에 얹음
+        tabs = {"n": 0}
+
+        def press(key):
+            orig_press(key)
+            if key == "Tab":
+                tabs["n"] += 1
+                # 마지막 셀에서 Tab을 누르면 행이 생기는 동작 흉내
+                # (프로그램은 행이 모자랄 때만 Tab을 누른다)
+                if state["rows"] < 8:
+                    add_row(page)
+        page.keyboard.press = press
+    return page, state
+
+
+rows8x3 = [[f"r{r}c{c}" for c in range(3)] for r in range(8)]
+page, state = table_page()
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: 기본 3×3에서 행 추가로 24칸 입력",
+      state == {"rows": 8, "cols": 3}
+      and all(f"r{r}c{c}" in page.typed_text
+              for r in range(8) for c in range(3)))
+
+page, state = table_page(with_add_row=False, tab_adds_row=True)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: 행 추가 버튼 없으면 Tab 확장으로 24칸 입력",
+      state == {"rows": 8, "cols": 3})
+
+page, state = table_page()
+naver_editor._input_table(
+    page, Block(kind="table", rows=[["구분", "금리"], ["기본", "연 5%"]]),
+    log_tmp())
+check("표 2×2: 기본 3×3에서 행/열 삭제로 축소",
+      state == {"rows": 2, "cols": 2})
+
+page, state = table_page(with_add_row=False, with_del=False)
+try:
+    naver_editor._input_table(
+        page, Block(kind="table", rows=[["구분", "금리"], ["기본", "연 5%"]]),
+        log_tmp())
+    check("표 축소 불가 시 중단(빈 열 저장 방지)", False)
+except DraftAbort:
+    check("표 축소 불가 시 중단(빈 열 저장 방지)", True)
+
+# 실사용 회귀 (2026-12-17): aria-label 행 추가 버튼도 Tab 확장도
+# 안 되는 실제 화면. 우클릭 메뉴 / 표 왼쪽 ⊕ 핸들로 늘려야 한다.
+page, state = table_page(with_add_row=False, context_menu=True)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: 버튼·Tab 없이 우클릭 메뉴로 행 추가",
+      state == {"rows": 8, "cols": 3}
+      and all(f"r{r}c{c}" in page.typed_text
+              for r in range(8) for c in range(3)))
+
+page, state = table_page(with_add_row=False, edge_handle=True)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: 왼쪽 경계 맨 아래 + 버튼으로 행 추가 (실측 방식)",
+      state == {"rows": 8, "cols": 3} and page.mouse_clicks
+      and all(x < 100 for x, _y in page.mouse_clicks))
+
+# v1.10.0: GitHub 레퍼런스 실측대로 클립보드 HTML 붙여넣기가 1순위
+page, state = table_page(with_add_row=False, paste="ok",
+                         with_table_button=False)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: HTML 붙여넣기 (셀 내용 검증)",
+      state == {"rows": 8, "cols": 3}
+      and "button[aria-label*='표']" not in page.clicks)
+
+page, state = table_page(with_add_row=False, paste="wrong",
+                         with_table_button=False)
+try:
+    naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
+                              log_tmp())
+    check("표 붙여넣기 셀 수 불일치 시 중단(깨진 표 저장 방지)", False)
+except DraftAbort:
+    check("표 붙여넣기 셀 수 불일치 시 중단(깨진 표 저장 방지)", True)
+
+page, state = table_page(with_add_row=False, paste="text",
+                         with_table_button=False)
+try:
+    naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
+                              log_tmp())
+    check("표 붙여넣기가 텍스트로 박히면 중단", False)
+except DraftAbort:
+    check("표 붙여넣기가 텍스트로 박히면 중단", True)
+
+# 붙여넣기 1순위: 표 버튼이 있어도 붙여넣기가 되면 버튼을 누르지 않는다
+page, state = table_page(with_add_row=False, paste="ok",
+                         with_table_button=True)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: 붙여넣기 1순위 (표 버튼 미클릭, 경계 + 미사용)",
+      state == {"rows": 8, "cols": 3}
+      and "button[aria-label*='표']" not in page.clicks
+      and not page.mouse_clicks)
+
+# 붙여넣기가 아무것도 못 만들면 표 버튼+경계 방식으로 폴백
+page, state = table_page(with_add_row=False, edge_handle=True, paste=None)
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: 붙여넣기 무반응이면 경계 + 폴백",
+      state == {"rows": 8, "cols": 3} and page.mouse_clicks)
+
+check("표 버튼 셀렉터: 의미 기반(data-name)이 클래스보다 앞",
+      naver_editor.SELECTORS["table_button"][0] == "button[data-name='table']")
+
+page, state = table_page(with_add_row=False)
+try:
+    naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
+                              log_tmp())
+    check("표 행 추가 전부 실패 시 중단(저장 방지)", False)
+except DraftAbort as e:
+    check("표 행 추가 전부 실패 시 중단(저장 방지)",
+          "PC 화면" in str(e))
+
+# ---------- 티스토리 정상 흐름 ----------
+from draft_program import tistory_editor  # noqa: E402
+
+tpkg = load_package(ROOT / "samples" / "nakchal")
+
+
+def tistory_page():
+    elements = [
+        el(selectors={"textarea[placeholder*='제목']"}),
+        el(selectors={"div[contenteditable='true']"}),
+        el(selectors={"div[contenteditable='true'] img"},
+           count_source="images", _count=0),
+        el(selectors={"div[contenteditable='true'] table"},
+           count_source="tables", _count=0),
+        el(selectors={"input[type='file'][accept*='image']"}),
+        el(selectors={"#category-btn", "select[name='category']"}),
+        el(tpkg.meta["category"], selectors={".category-list li"}),
+        el(selectors={"input[placeholder*='태그']",
+                      "#tagText", "input[name='tag']"}),
+        el("임시저장"),
+        el("완료"),
+    ]
+    return FakePage(body=tpkg.title, elements=elements)
+
+
+page = tistory_page()
+result = tistory_editor.save_tistory_draft(page, tpkg, log_tmp())
+check("티스토리 임시저장 완료(가짜 화면)", result["status"] == "saved")
+check("티스토리: 임시저장 클릭, 완료 미클릭",
+      "임시저장" in page.clicks and "완료" not in page.clicks)
+check("티스토리: 새 글 URL로만 진입",
+      page.goto_urls[0].endswith("/manage/newpost/"))
+check("티스토리: 저장 후 에디터 재진입 없음",
+      sum("newpost" in u for u in page.goto_urls) == 1)
+
+# 카카오 로그인 화면 중단
+page = tistory_page()
+page.body = "카카오계정으로 로그인"
+try:
+    tistory_editor.save_tistory_draft(page, tpkg, log_tmp())
+    check("티스토리 로그인 화면 중단", False)
+except DraftAbort:
+    check("티스토리 로그인 화면 중단", True)
+
+# ---------- HTML 렌더 ----------
+from draft_program.html_render import blocks_to_html  # noqa: E402
+from draft_program.markdown_parse import parse_post  # noqa: E402
+
+blocks, _ = parse_post("# 제목\n\n<script>alert(1)</script> **굵게**\n\n"
+                       "| a<b | c |\n|---|---|\n| 1 | 2 |\n\n![x](body_1.png)\n")
+html_out = blocks_to_html(blocks)
+check("HTML: script 이스케이프", "<script>" not in html_out)
+check("HTML: 표+셀 이스케이프", "<table " in html_out and "a&lt;b" in html_out and "data-ke-align" in html_out)
+check("HTML: 굵게 변환", "<strong>굵게</strong>" in html_out)
+
+# v1.9.0: 네이버 경계 + 버튼 1순위, 티스토리 격자 선택 1순위
+paste_html = naver_editor._table_html(rows8x3)
+check("네이버 표 HTML: 엑셀식 StartFragment+colgroup+tbody",
+      "StartFragment" in paste_html and "<colgroup>" in paste_html
+      and "<tbody>" in paste_html and paste_html.count("<tr>") == 8)
+check("티스토리 셀렉터: 실측 제목/태그/카테고리/첨부",
+      tistory_editor.SELECTORS["title"][0] == "#post-title-inp"
+      and tistory_editor.SELECTORS["tag_input"][0] == "#tagText"
+      and tistory_editor.SELECTORS["category"][0] == "#category-btn"
+      and tistory_editor.SELECTORS["attach_button"][0] == "#attach-image")
+
+
+class TinyPage(FakePage):
+    def __init__(self, cells):
+        super().__init__(body="")
+        self.cells = cells
+    def evaluate(self, js, arg=None):
+        if "insertContent" in js:
+            return {"before": {"tables": 0, "cells": 0, "images": 0},
+                    "after": {"tables": 1, "cells": self.cells,
+                              "images": 0}}
+        return None
+
+
+tpage = TinyPage(4)
+tistory_editor._insert_segment(
+    tpage, None, "#tinymce",
+    [Block(kind="table", rows=[["a", "b"], ["1", "2"]])], log_tmp())
+check("티스토리 TinyMCE 표 삽입 셀 수 검증 통과", True)
+try:
+    tistory_editor._insert_segment(
+        TinyPage(3), None, "#tinymce",
+        [Block(kind="table", rows=[["a", "b"], ["1", "2"]])], log_tmp())
+    check("티스토리 TinyMCE 표 셀 수 불일치 중단", False)
+except DraftAbort:
+    check("티스토리 TinyMCE 표 셀 수 불일치 중단", True)
+
+
+# 티스토리 격자 선택 (실측: 표 버튼 -> 10x10 격자 -> 클릭 삽입, Tab 이동)
+def tistory_grid_page():
+    state = {"tables": 0, "cells": 0}
+
+    def show_grid(page):
+        for _ in range(100):
+            page.elements.append(el(
+                selectors={".mce-grid a"}, on_click=insert_grid))
+
+    def insert_grid(page):
+        # 격자 칸 index = (행-1)*10+(열-1) — 클릭된 칸 위치로 크기 결정
+        idx = page._grid_clicked
+        state["tables"] += 1
+        state["cells"] += ((idx // 10) + 1) * ((idx % 10) + 1)
+        page.table_blocks = state["tables"]
+        page._sync_counts()
+
+    elements = [
+        el(selectors={"div[contenteditable='true']"}),
+        el(selectors={"div[contenteditable='true'] table"},
+           count_source="tables", _count=0),
+        el(selectors={"button[aria-label*='테이블']"},
+           on_click=show_grid),
+    ]
+    page = FakePage(body="", elements=elements)
+    page._grid_clicked = 0
+    orig_locator = page.locator
+
+    def locator(sel):
+        loc = orig_locator(sel)
+        if sel == ".mce-grid a":
+            orig_nth = loc.nth
+
+            def nth(i):
+                item = orig_nth(i)
+                orig_click = item.click
+
+                def click(button="left"):
+                    page._grid_clicked = i
+                    orig_click(button)
+                item.click = click
+                return item
+            loc.nth = nth
+        if sel.endswith(" td"):
+            class CellLoc(type(loc)):
+                def count(self_inner):
+                    return state["cells"]
+            return CellLoc(page, sel)
+        return loc
+    page.locator = locator
+    # 마지막 셀 Tab 행 추가 흉내: 셀 수만큼 Tab이 쌓이면 행 추가
+    orig_press = page.keyboard.press
+    tabs = {"n": 0}
+
+    def press(key):
+        orig_press(key)
+        if key == "Tab":
+            tabs["n"] += 1
+            if state["cells"] and tabs["n"] >= state["cells"]:
+                state["cells"] += 3  # 3열 표 기준 새 행
+    page.keyboard.press = press
+    page.evaluate = lambda js, arg=None: None  # TinyMCE API 없음 흉내
+    return page, state
+
+
+gpage, gstate = tistory_grid_page()
+tistory_editor._insert_segment(
+    gpage, gpage.locator("div[contenteditable='true']").first,
+    "div[contenteditable='true']",
+    [Block(kind="table", rows=rows8x3)], log_tmp())
+check("티스토리 격자 선택으로 8행×3열 표 입력 (Tab 셀 이동)",
+      gstate == {"tables": 1, "cells": 24}
+      and gpage.keys.count("Tab") == 23
+      and all(f"r{r}c{c}" in gpage.typed_text
+              for r in range(8) for c in range(3)))
+
+gpage, gstate = tistory_grid_page()
+rows12x3 = [[f"r{r}c{c}" for c in range(3)] for r in range(12)]
+tistory_editor._insert_segment(
+    gpage, gpage.locator("div[contenteditable='true']").first,
+    "div[contenteditable='true']",
+    [Block(kind="table", rows=rows12x3)], log_tmp())
+check("티스토리 격자 10행 초과는 마지막 셀 Tab으로 행 추가해 입력",
+      gstate == {"tables": 1, "cells": 36})
+
+# ---------- 클립 ----------
+from draft_program import clip as clip_mod  # noqa: E402
+import shutil  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    dst = Path(tmp) / "pkg"
+    shutil.copytree(ROOT / "samples" / "buyi-canvas", dst)
+    (dst / "clip.mp4").write_bytes(b"fake")
+    meta = dst / "meta.yaml"
+    meta.write_text(meta.read_text(encoding="utf-8") + """
+clip:
+  file: clip.mp4
+  title: "테스트 클립"
+  description: "설명"
+  hashtags: [테스트]
+  ai_generated: true
+  link_post: same
+""", encoding="utf-8")
+    cpkg = load_package(dst)
+    check("클립 패키지 검증 통과", cpkg.ok)
+    plan = build_full_plan(cpkg)
+    check("계획에 클립 단계+AI 확인 포함",
+          "clip_save_draft" in plan.kinds() and "clip_ai_on" in plan.kinds())
+
+    def clip_page(ai_on=True):
+        elements = [
+            el(selectors={"input[type='file'][accept*='video']"}),
+            el(selectors={"input[placeholder*='제목']"}),
+            el(selectors={"textarea[placeholder*='설명']"}),
+            el(selectors={"input[placeholder*='해시태그']"}),
+            el(selectors={"[role='switch'][aria-label*='AI']"},
+               attrs={"aria-checked": "true" if ai_on else "false"}),
+            el("임시저장"),
+            el("공개"),
+        ]
+        return FakePage(body="kyoungh010 테스트 클립", elements=elements)
+
+    page = clip_page(ai_on=True)
+    result = clip_mod.save_clip_draft(page, cpkg, log_tmp())
+    check("클립 임시저장 완료(가짜 화면)", result["status"].startswith("saved"))
+    check("클립: 공개 미클릭", "공개" not in page.clicks)
+
+    page = clip_page(ai_on=False)
+    try:
+        clip_mod.save_clip_draft(page, cpkg, log_tmp())
+        check("클립 AI OFF면 중단", False)
+    except DraftAbort:
+        check("클립 AI OFF면 중단", True)
+    check("클립 AI OFF 시 임시저장도 안 누름", "임시저장" not in page.clicks)
+
+# 클립 없으면 skipped
+check("클립 없으면 skipped",
+      clip_mod.save_clip_draft(FakePage(), pkg, log_tmp())["status"] == "skipped")
+
+# ---------- 통계·대시보드 ----------
+from draft_program import stats as stats_mod  # noqa: E402
+from draft_program.dashboard import render_dashboard  # noqa: E402
+
+records = stats_mod.demo_records()
+agg = stats_mod.aggregate(records, days=7)
+check("통계 집계: 총 조회수 양수+실패 출처 표시",
+      agg["total"]["views"] > 0 and agg["failed_source_count"] >= 1)
+check("통계 집계: 유입 비율 합 1",
+      abs(sum(agg["total"]["referrer_ratios"].values()) - 1.0) < 0.01)
+html_out = render_dashboard(records, days=7)
+check("대시보드: 데모 배너+블로그 4곳+SVG, 외부 CDN 없음",
+      "데모" in html_out and "<svg" in html_out
+      and "부의 캔버스" in html_out and "http-equiv" not in html_out
+      and "<script src" not in html_out)
+check("대시보드: 수집 실패 숨기지 않음", "수집 실패" in html_out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    store = Path(tmp) / "stats.json"
+    stats_mod.save_record(store, records[0])
+    stats_mod.save_record(store, {**records[0], "views": 999})
+    loaded = stats_mod.load_store(store)
+    check("통계 저장: 같은 날짜/출처 교체", len(loaded) == 1
+          and loaded[0]["views"] == 999)
+
+# 소스 스캔: 발행 클릭 코드가 없는지 (금지 문구 상수 제외)
+import re  # noqa: E402
+bad = []
+for f in (ROOT / "draft_program").glob("*.py"):
+    src = f.read_text(encoding="utf-8")
+    for m in re.finditer(r'click_text\(page,\s*"(발행|공개|게시|완료)"', src):
+        bad.append(f"{f.name}:{m.group(0)}")
+check("소스에 발행/공개 클릭 호출 없음", not bad)
+
+print(f"전부 통과 ({passed}건)")

@@ -1,0 +1,55 @@
+# 부의 캔버스 (네이버) 프리셋
+# 이 파일을 고치면 다음 실행부터 반영됩니다. 파일이 없거나 깨지면
+# 프로그램 내장 기본값으로 동작하니, 잘못 고쳐도 프로그램은 죽지 않습니다.
+# 근거: ~/workspace/naver-drafts/buyi-canvas-style-guide.md (2026-12-15 기준 글)
+#   - 카테고리/주제/태그 10개/관련글 2개/번호 소제목: 가이드에서 확인된 값
+#   - 글자 크기·줄간격·표 색상 등 서식 수치: 근거가 없어 넣은 기본값 (바꿔도 됨)
+
+# 블로그 키 (파일 이름과 같게 유지)
+blog: buyi-canvas
+# 카테고리 — 원고 meta에 비어 있을 때만 이 값으로 채움 (실제 블로그 카테고리명과 똑같아야 함)
+category: 생활 경제 팔렛트
+# 주제 — 네이버만. 원고 meta에 비어 있을 때만 채움
+topic: 비즈니스·경제
+# 태그 목표 개수 — 원고 태그가 이보다 적으면 발행 전 체크에 표시
+tags_count: 10
+# 본문 글자 크기(px)
+font_size_px: 16
+# 본문 줄간격 (1.8 = 글자 크기의 1.8배)
+line_height: 1.8
+# 본문 정렬: left(왼쪽) | center(가운데) | right(오른쪽) | justify(양쪽)
+align: left
+# 소제목 모양: numbered(번호 소제목용 굵은 제목) | bar(왼쪽 막대) | underline(밑줄) | plain(기본)
+heading_style: numbered
+# 부제(첫 줄) 모양: bold(굵게) | muted(회색) | centered(가운데 굵게) | plain(기본)
+subtitle_style: bold
+# 소제목 막대·인용구 등에 쓰는 강조색 (#RRGGBB)
+accent_color: '#0B1220'
+# 이미지 캡션: show를 true로 바꾸면 format 형식으로 캡션 표시 ({alt}=이미지 설명, {filename}=파일명)
+image_caption:
+  show: false
+  format: '{alt}'
+# 표 모양: 글자 크기(px) / 머리글 배경색 / 테두리색 / 셀 안 여백
+table:
+  font_size_px: 14
+  header_bg: '#f5f6f7'
+  border_color: '#d9d9d9'
+  cell_padding: 8px 10px
+# 인용구 모양: bar(왼쪽 막대) | box(상자) | plain(기본)
+quote_style: bar
+# 구분선 모양: line(한 줄) | short-line(짧은 줄) | dots(점선) | space(빈 간격)
+divider_style: line
+# 관련글: 목표 개수와 섹션 제목
+related:
+  count: 2
+  heading: 함께 보면 좋은 글
+# 발행 전 확인할 점 — 임시저장 후 체크리스트로 보여줌. 항목을 더하거나 지워도 됨
+checklist:
+- 제목이 안내 문서 최종본과 같은지 확인 (파일명 제목과 다를 수 있음)
+- 대표이미지(썸네일 문구 편집본)가 본문 상단에 있고 대표로 지정됐는지, 문구가 잘리지 않는지 확인
+- 본문 이미지 2장이 body_1 → body_2 순서인지, 깨진 이미지가 없는지 확인
+- 한눈에 요약 불릿 5개와 번호 소제목 7~8개 구조인지 확인
+- 표마다 아래에 출처 한 줄이 있는지, 빈 열·빈 행·쪼개진 표·셀 오입력이 없는지 확인
+- 마무리에 ※ 출처·면책 문단(자료 기준일, 공식 안내 아님)이 있는지 확인
+- 관련글 링크 카드 2개가 새 창에서 열리는지 확인
+- 태그 10개, 카테고리 '생활 경제 팔렛트', 주제 '비즈니스·경제' 지정 확인

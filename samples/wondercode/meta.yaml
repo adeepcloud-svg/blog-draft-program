@@ -1,0 +1,11 @@
+blog: wondercode
+title: "스마트스토어 정산내역, 파이썬으로 10분 만에 정리하는 법"
+category: "AI 자동화"
+topic: "IT·컴퓨터"
+tags: [스마트스토어, 정산내역, 파이썬자동화, 엑셀자동화, 셀러, 온라인판매, 부업, 자동화, 데이터정리, 원더코드]
+thumbnail:
+  image: thumb.png
+  lines: ["정산내역 정리", "파이썬으로", "10분 컷"]
+  highlight: "10분 컷"
+  position: left
+publish_date: 2026-12-20

@@ -1,0 +1,18 @@
+# 쇼핑커넥트 공유 카탈로그 예시 — 복사해서 shopping_catalog.yaml로 만들고
+# 본인 쇼핑커넥트에서 발급받은 실제 링크로 교체하세요.
+# 사용법: meta.yaml에 shopping: {catalog: "../shopping_catalog.yaml"} 를 넣거나
+# 환경변수 DRAFT_SHOPPING_CATALOG에 이 파일 경로를 지정합니다.
+# keywords가 글 제목·태그·소제목·본문과 맞을 때만 자동으로 배치됩니다.
+products:
+  - name: "스트레칭 밴드"
+    url: "https://example.invalid/replace-with-your-shoppingconnect-link"
+    keywords: ["스트레칭 밴드", "밴드 운동", "저항 밴드"]
+    blogs: ["body-revive"]
+  - name: "폼롤러"
+    url: "https://example.invalid/replace-with-your-shoppingconnect-link"
+    keywords: ["폼롤러", "근막 이완", "마사지 롤러"]
+    blogs: ["body-revive"]
+  - name: "자세교정 방석"
+    url: "https://example.invalid/replace-with-your-shoppingconnect-link"
+    keywords: ["자세교정 방석", "자세 교정", "장요근"]
+    blogs: ["body-revive", "buyi-canvas"]
