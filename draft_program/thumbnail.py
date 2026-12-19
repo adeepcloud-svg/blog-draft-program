@@ -12,10 +12,17 @@
 문구가 여백 폭을 넘으면 자동 줄바꿈하고 폰트를 단계적으로 축소한다.
 그래도 안 들어가면 사용 폭을 넓히고, 마지막에는 줄 수를 줄여서라도
 썸네일을 만든다 (긴 멘트 때문에 중단하지 않음).
+
+겹침 방지 (2026-12-19 실사용 스크린샷): 원본이 세로형 완성 썸네일
+(글자가 이미 디자인돼 있음)인데 멘트가 제목에서 자동 생성된 경우,
+그 위에 제목을 또 얹으면 글자가 겹친다. 이때는 원본을 그대로
+thumb_final.png로 쓴다. meta.thumbnail.overlay=false면 항상 그대로
+쓰고, overlay=true면 세로형이어도 강제로 문구를 얹는다.
 """
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -72,6 +79,40 @@ def _load_font(path: str, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(path, size)
 
 
+def _dedupe_lines(lines: list[str]) -> list[str]:
+    """중복·포함 관계인 멘트 줄을 제거한다 (제목 중복 얹기 방지).
+
+    - 같은 줄 반복, 다른 줄에 통째로 포함되는 줄은 뺀다.
+    - 한 줄 안에서 같은 구가 반복되면 한 번만 남긴다.
+    """
+    def key(text: str) -> str:
+        return re.sub(r"[^0-9A-Za-z가-힣]", "", text)
+
+    cleaned: list[str] = []
+    for line in lines or []:
+        text = " ".join(str(line).split()).strip(" ,")
+        words = text.split()
+        # "12월에 넣고 12월에 넣고"처럼 구 전체가 반복되면 절반만
+        half = len(words) // 2
+        if half and len(words) % 2 == 0 and words[:half] == words[half:]:
+            words = words[:half]
+        # 연속 중복 단어 제거
+        words = [w for i, w in enumerate(words)
+                 if i == 0 or w != words[i - 1]]
+        text = " ".join(words)
+        if text and key(text):
+            cleaned.append(text)
+    out: list[str] = []
+    for text in cleaned:
+        k = key(text)
+        if any(k == key(kept) or k in key(kept) for kept in out):
+            continue
+        # 새 줄이 기존 줄을 포함하면 기존(짧은) 줄을 빼고 새 줄을 쓴다
+        out = [kept for kept in out if key(kept) not in k]
+        out.append(text)
+    return out
+
+
 def make_thumbnail(pkg, out_name: str = "thumb_final.png") -> Path:
     """패키지 썸네일 편집본 생성. 검증 통과한 패키지만 호출할 것.
 
@@ -80,21 +121,19 @@ def make_thumbnail(pkg, out_name: str = "thumb_final.png") -> Path:
     항목 없이 오는 경우).
     """
     thumb = pkg.thumbnail
-    lines = [str(x) for x in thumb.get("lines") or []]
+    raw_lines = [str(x) for x in thumb.get("lines") or []]
+    lines = _dedupe_lines(raw_lines)
+    title_lines = split_title_lines(pkg.title) if pkg.title else []
+    # 멘트가 제목에서 자동 생성된 것인지 (안내 문서에서 준 멘트와 구분)
+    from_title = not lines or thumb_lines_broken(lines) or \
+        _dedupe_lines(lines) == _dedupe_lines(title_lines)
     if lines and thumb_lines_broken(lines):
         # "5년 5 / 000만 원과 3년"처럼 숫자를 자른 문구는 제목에서
         # 의미 단위로 다시 나눈다 (실사용 스크린샷 반영).
-        lines = split_title_lines(pkg.title)
+        lines = title_lines
     if not lines:
-        lines = split_title_lines(pkg.title) if pkg.title else []
-    if not lines:
-        raise ThumbnailError("썸네일 멘트(lines)와 제목이 모두 없어 중단합니다.")
-    highlight = thumb.get("highlight")
-    if highlight not in lines:
-        highlight = next((ln for ln in lines if any(c.isdigit() for c in ln)),
-                         lines[len(lines) // 2])
-    position = thumb.get("position", "left")
-    tone = TONES.get(pkg.blog, TONES["buyi-canvas"])
+        lines = title_lines
+    lines = _dedupe_lines(lines)
 
     src = pkg.root / str(thumb.get("image", "thumb.png"))
     if src.is_file():
@@ -106,10 +145,34 @@ def make_thumbnail(pkg, out_name: str = "thumb_final.png") -> Path:
         img = Image.new("RGB", (1200, 630),
                         colors.get(pkg.blog, (20, 33, 61)))
     W, H = img.size
+
+    # 완성 썸네일 겹침 방지: 세로형 원본은 글자가 이미 디자인된
+    # 완성본인 경우가 많다 (2026-12-19 연말정산 스크린샷 — 제목
+    # 자동 멘트를 또 얹어 글자가 겹쳤다). 제목 자동 멘트일 때만
+    # 원본을 그대로 쓰고, 안내 문서 멘트면 기존대로 얹는다.
+    # overlay=false면 항상 그대로, overlay=true면 강제 합성.
+    overlay = thumb.get("overlay")
+    if src.is_file() and (overlay is False or
+                          (overlay is not True and H > W and from_title)):
+        out = pkg.root / out_name
+        img.save(out, "PNG")
+        return out
+
+    if not lines:
+        raise ThumbnailError("썸네일 멘트(lines)와 제목이 모두 없어 중단합니다.")
+    highlight = thumb.get("highlight")
+    if highlight not in lines:
+        highlight = next((ln for ln in lines if any(c.isdigit() for c in ln)),
+                         lines[len(lines) // 2])
+    position = thumb.get("position", "left")
+    tone = TONES.get(pkg.blog, TONES["buyi-canvas"])
     draw = ImageDraw.Draw(img)
     font_path = find_font()
 
     base_ratio = MAX_WIDTH_RATIO.get(position, 0.58)
+    if H > W:
+        # 세로형은 폭이 좁아 58%면 줄바꿈이 폭발해 줄이 겹쳐 보인다.
+        base_ratio = max(base_ratio, 0.88)
     # 세로로 긴 이미지에서 높이만 기준으로 잡으면 글자가 과하게 커진다
     start_size = max(20, int(min(H * START_SIZE_RATIO, W * 0.13)))
     preferred_min = max(20, int(min(H * PREFERRED_MIN_RATIO, W * 0.05)))
@@ -143,13 +206,19 @@ def make_thumbnail(pkg, out_name: str = "thumb_final.png") -> Path:
             chunks.append(cur)
         return chunks or [line]
 
+    def line_height(size):
+        font = _load_font(font_path, size)
+        bbox = draw.textbbox((0, 0), "가나다", font=font,
+                             stroke_width=stroke_w(size))
+        return max(int(size * LINE_SPACING), bbox[3] - bbox[1] + 4)
+
     def layout(size, max_w):
         font = _load_font(font_path, size)
         rendered = []
         for line in lines:
             for chunk in wrap_line(line, font, size, max_w):
                 rendered.append((chunk, line == highlight))
-        block_h = int(size * LINE_SPACING) * len(rendered)
+        block_h = line_height(size) * len(rendered)
         return rendered, block_h
 
     def fits(size, max_w):
@@ -191,7 +260,7 @@ def make_thumbnail(pkg, out_name: str = "thumb_final.png") -> Path:
             rendered[-1] = (text + "…", hl)
 
     font = _load_font(font_path, size)
-    line_h = int(size * LINE_SPACING)
+    line_h = line_height(size)
     block_h = line_h * len(rendered)
     margin_x = int(W * 0.055)
 

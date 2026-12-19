@@ -22,7 +22,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-VERSION = "2.0.9"
+VERSION = "2.0.10"
 
 # 기본 업데이트 서버: GitHub Releases (공개 저장소 필요).
 # 저장소를 만들면 이 주소 그대로 동작한다. 다른 서버를 쓰면

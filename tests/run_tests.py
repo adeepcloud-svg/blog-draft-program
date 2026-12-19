@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from draft_program.markdown_parse import parse_post
 from draft_program.package import load_package
-from draft_program.thumbnail import ThumbnailError, make_thumbnail
+from draft_program.thumbnail import ThumbnailError, _dedupe_lines, make_thumbnail
 
 SAMPLE = Path(__file__).parent.parent / "samples" / "buyi-canvas"
 passed = 0
@@ -69,6 +69,54 @@ with tempfile.TemporaryDirectory() as tmp:
     pkg = load_package(d)
     out = make_thumbnail(pkg)
     check("긴 제목 멘트 썸네일 생성", out.is_file())
+
+# 썸네일 중복 제거 + 완성본 겹침 방지 (2026-12-19 연말정산 스크린샷:
+# 세로형 완성 썸네일 위에 제목 자동 멘트를 또 얹어 글자가 겹쳤다)
+check("썸네일 멘트 중복·포함 줄 제거",
+      _dedupe_lines(["12월에 넣고", "12월에 넣고 1월에 확인한다",
+                     "12월에 넣고", "연금계좌 1월 15일"])
+      == ["12월에 넣고 1월에 확인한다", "연금계좌 1월 15일"])
+check("썸네일 멘트 반복 구 제거",
+      _dedupe_lines(["12월에 넣고 12월에 넣고"]) == ["12월에 넣고"])
+
+import types as _types
+from PIL import Image as _Image
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    # 글자가 이미 디자인된 세로형 완성 썸네일 흉내 (단색+흰 띠)
+    cover = _Image.new("RGB", (600, 900), (10, 18, 32))
+    for x in range(600):
+        for y in range(200, 260):
+            cover.putpixel((x, y), (250, 204, 21))
+    cover.save(root / "thumb.png")
+    title = ("연말정산, 12월에 넣고 1월에 확인한다 — "
+             "연금계좌 900만 원과 1월 15일 간소화 개통")
+    from draft_program.markdown_parse import split_title_lines
+    pkg_stub = _types.SimpleNamespace(
+        root=root, blog="buyi-canvas", title=title,
+        thumbnail={"image": "thumb.png",
+                   "lines": split_title_lines(title),
+                   "position": "left"})
+    out = make_thumbnail(pkg_stub)
+    check("세로형 완성 썸네일+제목 자동 멘트면 원본 그대로 사용",
+          _Image.open(out).tobytes() == cover.tobytes())
+    # 안내 문서 멘트(제목과 다름)면 세로형에도 기존대로 합성한다
+    pkg_stub.thumbnail = {"image": "thumb.png",
+                          "lines": ["핵심만", "짧게 정리"],
+                          "position": "left"}
+    out = make_thumbnail(pkg_stub)
+    check("세로형+안내 멘트면 문구 합성",
+          _Image.open(out).tobytes() != cover.tobytes())
+    # overlay=false면 가로형이어도 원본 그대로
+    cover.resize((900, 600)).save(root / "thumb.png")
+    pkg_stub.thumbnail = {"image": "thumb.png", "lines": ["핵심만"],
+                          "overlay": False, "position": "left"}
+    out = make_thumbnail(pkg_stub)
+    check("overlay=false면 원본 그대로",
+          _Image.open(out).size == (900, 600)
+          and _Image.open(out).tobytes()
+          == cover.resize((900, 600)).tobytes())
 
 blocks, warnings = parse_post("| a | b |\n|---|---|\n| 1 |  |\n")
 check("표 빈 셀 자동수정(경고 없음)", warnings == [])

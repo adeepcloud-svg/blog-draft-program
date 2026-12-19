@@ -1,6 +1,6 @@
 {
-  "version": "2.0.9",
-  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.9/blog-draft-program.exe",
+  "version": "2.0.10",
+  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.10/blog-draft-program.exe",
   "sha256": "",
-  "notes": "네이버 표 정확한 크기 붙여넣기(html+plain, 윈도우 CF_HTML) 1순위, 크기 조정은 폴백"
+  "notes": "표 검증 셀 개수+내용 대조(행/열 DOM 조회 실패해도 통과), 세로형 완성 썸네일에 제목 자동 멘트 중복 합성 방지"
 }

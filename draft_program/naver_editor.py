@@ -771,13 +771,20 @@ def _cell_locator(page):
     return best, max(best_count, 0)
 
 
-def _last_table_dims(page, new_cells: int) -> tuple[int, int]:
-    """방금 삽입된 표의 (행, 열). DOM 조회 우선, 안 되면 기본 3×3 추정."""
+def _table_dims_or_none(page) -> tuple[int, int] | None:
+    """마지막 표의 (행, 열)을 DOM에서 읽는다. 못 읽으면 None.
+
+    2026-12-19 실사용: 표는 7×3(셀 21칸)으로 제대로 들어갔는데
+    '.se-main-container' 안쪽만 찾는 셀렉터가 표를 못 찾아
+    크기 확인 실패로 중단됐다. 셀 로케이터('.se-table td')는
+    잡혔으므로, 표 탐색 범위를 그만큼 넓히고 보이는 표만 본다.
+    """
     try:
         dims = page.evaluate(
-            "() => { const ts = document.querySelectorAll("
-            "'.se-main-container .se-table table, "
-            ".se-main-container table');"
+            "() => { const ts = Array.from(document.querySelectorAll("
+            "'.se-table table, .se-main-container table, table'))"
+            ".filter(t => t.querySelectorAll('td,th').length"
+            " && t.getClientRects().length);"
             " const t = ts[ts.length - 1]; if (!t) return null;"
             " const trs = t.querySelectorAll('tr');"
             " const cols = trs.length ?"
@@ -785,9 +792,17 @@ def _last_table_dims(page, new_cells: int) -> tuple[int, int]:
             " return {rows: trs.length, cols: cols,"
             " cells: t.querySelectorAll('td,th').length}; }")
     except Exception:
-        dims = None
+        return None
     if isinstance(dims, dict) and dims.get("rows") and dims.get("cols"):
         return int(dims["rows"]), int(dims["cols"])
+    return None
+
+
+def _last_table_dims(page, new_cells: int) -> tuple[int, int]:
+    """방금 삽입된 표의 (행, 열). DOM 조회 우선, 안 되면 기본 3×3 추정."""
+    dims = _table_dims_or_none(page)
+    if dims is not None:
+        return dims
     if new_cells == 9:
         return 3, 3  # 스마트에디터 기본 삽입 크기 (실사용 확인)
     # 정사각형이면 그 크기, 아니면 열 수를 알 수 없어 중단 쪽으로.
@@ -892,9 +907,10 @@ def _table_geometry(page) -> dict | None:
     """
     try:
         geo = page.evaluate(
-            "() => { const ts = document.querySelectorAll("
-            "'.se-main-container .se-table table, "
-            ".se-main-container table');"
+            "() => { const ts = Array.from(document.querySelectorAll("
+            "'.se-table table, .se-main-container table, table'))"
+            ".filter(t => t.querySelectorAll('td,th').length"
+            " && t.getClientRects().length);"
             " const t = ts[ts.length - 1]; if (!t) return null;"
             " t.scrollIntoView({block: 'center'});"
             " const r = t.getBoundingClientRect();"
@@ -1352,21 +1368,37 @@ def _paste_via_event(page, html_text: str,
     return ok is True
 
 
-def _last_table_texts(page) -> list[str] | None:
-    """마지막 표의 셀 텍스트 목록. 못 읽으면 None."""
+def _last_table_texts(page, count: int | None = None) -> list[str] | None:
+    """마지막 표의 셀 텍스트 목록. 못 읽으면 None.
+
+    DOM 표 탐색이 실패해도 셀 로케이터('.se-table td' 등)는 잡히는
+    경우가 있어(2026-12-19 실사용), count가 주어지면 마지막 count칸을
+    셀 로케이터로 직접 읽는 폴백을 쓴다.
+    """
     try:
         texts = page.evaluate(
-            "() => { const ts = document.querySelectorAll("
-            "'.se-main-container .se-table table, "
-            ".se-main-container table');"
+            "() => { const ts = Array.from(document.querySelectorAll("
+            "'.se-table table, .se-main-container table, table'))"
+            ".filter(t => t.querySelectorAll('td,th').length"
+            " && t.getClientRects().length);"
             " const t = ts[ts.length - 1]; if (!t) return null;"
             " return Array.from(t.querySelectorAll('td,th'))"
             ".map(td => (td.innerText || '').trim()); }")
     except Exception:
-        return None
-    if not isinstance(texts, list):
-        return None
-    return [str(t).strip() for t in texts]
+        texts = None
+    if isinstance(texts, list) and texts and \
+            (count is None or len(texts) >= count):
+        out = [str(t).strip() for t in texts]
+        return out[-count:] if count else out
+    if count:
+        loc, total = _cell_locator(page)
+        if loc is not None and total >= count:
+            try:
+                return [loc.nth(i).inner_text().strip()
+                        for i in range(total - count, total)]
+            except Exception:
+                return None
+    return None
 
 
 
@@ -1416,20 +1448,38 @@ def _try_paste_table(page, rows: list[list[str]], before: int,
     tables_now = count_of(page, SELECTORS["table_block"])
     if tables_now == before + 1:
         _, cells_now = _cell_locator(page)
-        cur_rows, cur_cols = _last_table_dims(page, cells_now - before_cells)
-        texts = _last_table_texts(page)
+        cells_delta = cells_now - before_cells
+        dims = _table_dims_or_none(page)
+        texts = _last_table_texts(page, len(flat))
         norm = lambda t: " ".join(t.replace("\xa0", " ").split())  # noqa: E731
-        if (cur_rows, cur_cols) != (n_rows, n_cols) or \
-                cells_now - before_cells != len(flat) or \
-                (texts is not None and len(texts) == len(flat) and
-                 any(norm(a) != norm(b) for a, b in zip(texts, flat))):
+        content_ok = texts is not None and len(texts) == len(flat) and \
+            all(norm(a) == norm(b) for a, b in zip(texts, flat))
+        content_bad = texts is not None and len(texts) == len(flat) and \
+            not content_ok
+        # 검증 기준: 셀 개수 + 셀 내용 대조가 기본이다. 행/열을 DOM에서
+        # 읽을 수 있으면 그것도 맞아야 하지만, 못 읽는다는 이유만으로
+        # 중단하지 않는다 (2026-12-19: 7x3=21칸이 제대로 들어갔는데
+        # 크기 확인 실패로 중단된 사고). 단, 크기도 못 읽고 내용도
+        # 대조할 수 없으면 확인 불가라 중단한다.
+        if cells_delta != len(flat) or content_bad or \
+                (dims is not None and dims != (n_rows, n_cols)) or \
+                (dims is None and not content_ok):
             _dump_table_controls(page, log)
+            dims_text = (f"{dims[0]}행x{dims[1]}열" if dims
+                         else "행/열 확인 불가")
             raise DraftAbort(
                 f"붙여넣은 표가 원고와 달라 중단합니다 (원고 "
-                f"{n_rows}행x{n_cols}열, 화면 {cur_rows}행x{cur_cols}열 "
+                f"{n_rows}행x{n_cols}열 {len(flat)}칸, 화면 {dims_text} "
+                f"셀 {cells_delta}칸, 내용 "
+                f"{'일치' if content_ok else '불일치/확인 불가'} "
                 "— 깨진 표는 저장하지 않음. 이 글은 저장하지 마세요)")
-        log.warn(f"표 {n_rows}행x{n_cols}열을 HTML 붙여넣기로 넣었습니다 "
-                 "— 발행 전 표 모양을 눈으로 확인하세요")
+        if dims is None:
+            log.warn(f"표 {n_rows}행x{n_cols}열: 행/열은 DOM에서 못 읽어 "
+                     f"셀 {cells_delta}칸과 셀 내용 대조로 검증했습니다 "
+                     "— 발행 전 표 모양을 눈으로 확인하세요")
+        else:
+            log.warn(f"표 {n_rows}행x{n_cols}열을 HTML 붙여넣기로 "
+                     "넣었습니다 — 발행 전 표 모양을 눈으로 확인하세요")
         pace()
         _move_to_end(page)
         return True
@@ -1559,7 +1609,7 @@ def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
             "저장하지 않음)")
     # 셀 내용 검증: 화면에서 읽히면 원고와 대조한다. 타이핑이 셀에
     # 안 들어갔거나 엉뚱한 칸에 들어간 경우를 저장 전에 잡는다.
-    texts = _last_table_texts(page)
+    texts = _last_table_texts(page, needed)
     if texts is not None and len(texts) == needed:
         norm = lambda t: " ".join(t.replace("\xa0", " ").split())  # noqa: E731
         mismatch = [i for i, (a, b) in enumerate(zip(texts, flat))

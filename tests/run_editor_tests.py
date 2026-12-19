@@ -71,7 +71,10 @@ def naver_page(account="kyoungh010", body_extra=""):
         page.table_blocks += 1
         page._sync_counts()
         for _ in range(4):  # 샘플 표 2행×2열
-            page.elements.append(el(selectors={".se-table td"}))
+            cell = el(selectors={".se-table td"})
+            cell["on_click"] = lambda pg, c=cell: setattr(
+                pg, "_active_cell", c)
+            page.elements.append(cell)
     elements = [
         el(selectors={".se-title-text"}),
         el(selectors={".se-main-container"}),
@@ -108,8 +111,17 @@ def naver_page(account="kyoungh010", body_extra=""):
         el(selectors={"button[class*='save_btn']"}),
         el("임시저장"),
     ]
-    return FakePage(body=f"{account} {pkg.title} {body_extra}",
+    page = FakePage(body=f"{account} {pkg.title} {body_extra}",
                     elements=elements)
+    orig_type = page.keyboard.type
+
+    def type_into_cell(text, delay=0):
+        orig_type(text, delay)
+        cell = getattr(page, "_active_cell", None)
+        if cell is not None:
+            cell["text"] += text
+    page.keyboard.type = type_into_cell
+    return page
 
 
 page = naver_page()
@@ -294,7 +306,7 @@ from draft_program.markdown_parse import Block  # noqa: E402
 
 def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
                context_menu=False, edge_handle=False, paste=None,
-               with_table_button=True):
+               with_table_button=True, dims_unknown=False):
     state = {"rows": 0, "cols": 0}
 
     def cells(page):
@@ -428,7 +440,11 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
         if "slice(0, 120)" in js:  # 실패 진단 덤프
             return []
         if "td.innerText" in js:  # 마지막 표 셀 텍스트
+            if dims_unknown:
+                return None  # DOM 표 탐색 실패 흉내 (셀은 잡힘)
             return [e["text"] for e in cells(page)]
+        if dims_unknown and "getClientRects" in js:
+            return None  # 행/열 DOM 조회 실패 흉내
         return ({"rows": state["rows"], "cols": state["cols"],
                  "cells": state["rows"] * state["cols"]}
                 if state["rows"] else None)
@@ -536,6 +552,27 @@ for _rows, _dims in ((rows7x3, {"rows": 7, "cols": 3}),
 check("붙여넣기 클립보드: html+plain 둘 다, 단순 table/tbody/td",
       page._clipboard_arg["html"].startswith("<table><tbody><tr><td><p><b>")
       and page._clipboard_arg["plain"].splitlines()[0] == "r0c0\tr0c1")
+
+# 실사용 회귀 (2026-12-19 부의 캔버스 연말정산): 표는 7x3=21칸으로
+# 제대로 들어갔는데 행/열 DOM 조회가 실패해 "삽입된 표 크기를 확인할
+# 수 없어 중단 (셀 21칸)"으로 멈췄다. 셀 개수+내용 대조로 통과해야 한다.
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste="ok", with_table_button=False,
+                         dims_unknown=True)
+naver_editor._input_table(page, Block(kind="table", rows=rows7x3),
+                          log_tmp())
+check("표 7x3: 행/열 DOM 조회 실패해도 셀 21칸+내용 대조로 통과",
+      state == {"rows": 7, "cols": 3})
+
+# 붙여넣은 표가 원고와 다른 크기(3x3 빈 표)면 여전히 중단
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste="wrong", with_table_button=False)
+try:
+    naver_editor._input_table(page, Block(kind="table", rows=rows7x3),
+                              log_tmp())
+    check("붙여넣은 표 크기·내용 불일치 시 중단", False)
+except DraftAbort:
+    check("붙여넣은 표 크기·내용 불일치 시 중단", True)
 
 # 붙여넣기가 텍스트로 박히면 실행취소로 되돌린 뒤 표 버튼 폴백
 page, state = table_page(with_add_row=True, paste="text",
