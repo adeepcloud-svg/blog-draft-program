@@ -396,7 +396,12 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
             page.typed_text += chunk
             pending["chunk"] = chunk
 
-        if paste == "ok":
+        if paste == "retry_ok":
+            # 첫 붙여넣기는 무반응(포커스 상실 등), 재시도에서 성공
+            state["paste_calls"] = state.get("paste_calls", 0) + 1
+            if state["paste_calls"] >= 2:
+                make_table()
+        elif paste in ("ok", "event_ok"):
             make_table()
         elif paste == "simple_ok":
             # 스타일 HTML(th/StartFragment)은 거부, 단순 HTML만 표로 변환
@@ -415,11 +420,15 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
     def fake_evaluate(js, arg=None):
         if "navigator.clipboard.write" in js:
             page._clipboard_arg = arg or {}
-            if paste is None:
-                return False
+            if paste is None or paste == "event_ok":
+                return False  # 클립보드 쓰기 거부 흉내
             pending.update(arg or {})
             return True
         if "ClipboardEvent" in js:
+            if paste == "event_ok":
+                pending.update(arg or {})
+                do_paste()
+                return True
             return False  # 합성 이벤트는 안 먹는 화면 흉내
         if "closest('.se-table')" in js:  # 커서 이동
             return True
@@ -583,6 +592,43 @@ check("표 8×3: 붙여넣기 오염 시 되돌리고 표 버튼 폴백 (중복 
       and "Control+z" in page.keys
       and page.typed_text.count("r0c0") == 1
       and page.typed_text.count("r7c2") == 1)
+
+# 실사용 회귀 (2026-12-19 원더코드 4x4 표): 앞 표들은 붙여넣기가
+# 됐는데 마지막 표만 사유 없이 크기 조정 폴백으로 넘어가 3열->4열
+# 늘리기에서 중단됐다. 붙여넣기 실패 사유를 로그에 남기고, 본문이
+# 그대로면 재시도(클립보드 -> 합성 이벤트)해야 한다.
+rows4x4 = [[f"r{r}c{c}" for c in range(4)] for r in range(4)]
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste="retry_ok", with_table_button=False)
+log_retry = log_tmp()
+naver_editor._input_table(page, Block(kind="table", rows=rows4x4),
+                          log_retry)
+check("표 4x4: 첫 붙여넣기 무반응이면 재시도해 정확한 크기 삽입",
+      state == {"rows": 4, "cols": 4, "paste_calls": 2}
+      and any("붙여넣기 실패" in w for w in log_retry.data["warnings"])
+      and any("성공" in w for w in log_retry.data["warnings"]))
+
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste="event_ok", with_table_button=False)
+log_event = log_tmp()
+naver_editor._input_table(page, Block(kind="table", rows=rows4x4),
+                          log_event)
+check("표 4x4: 클립보드 쓰기 거부 시 합성 paste 이벤트로 삽입",
+      state == {"rows": 4, "cols": 4}
+      and any("클립보드 쓰기 거부" in w
+              for w in log_event.data["warnings"]))
+
+# 붙여넣기도 폴백도 실패하면 중단 사유에 붙여넣기 실패 원인이 남는다
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste=None, with_table_button=True)
+try:
+    naver_editor._input_table(page, Block(kind="table", rows=rows4x4),
+                              log_tmp())
+    check("표 4x4: 폴백 실패 중단 사유에 붙여넣기 실패 원인 포함", False)
+except DraftAbort as e:
+    check("표 4x4: 폴백 실패 중단 사유에 붙여넣기 실패 원인 포함",
+          "붙여넣기 실패 사유" in str(e)
+          and "클립보드 쓰기 거부" in str(e))
 
 # 붙여넣기 무반응 + 표 버튼도 없으면 중단
 page, state = table_page(with_add_row=False, paste=None,

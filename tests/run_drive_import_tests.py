@@ -184,6 +184,41 @@ with tempfile.TemporaryDirectory() as tmp:
     check("zip에서 1편", len(results2) == 1)
     check("블로그 지정 적용", results2[0].blog == "wondercode")
 
+    print("[클립 커버는 대표/본문 이미지에서 제외]")
+    # 실사용 회귀 (2026-12-19 부의 캔버스 연말정산): clip_cover.png가
+    # 이름의 "cover"에 걸리고 이름순으로도 앞서 대표 이미지가 됐다.
+    clip_dir = root / "clip-post"
+    clip_dir.mkdir()
+    (clip_dir / "원고.md").write_text(
+        "연말정산 정리입니다.\n\n## 1. 12월에 할 일\n\n본문 문단.\n",
+        encoding="utf-8")
+    (clip_dir / "발행안내.txt").write_text(
+        "제목: 연말정산, 12월에 넣고 1월에 확인한다\n"
+        "썸네일 문구:\n12월에 넣고\n1월에 확인한다\n"
+        "태그: 연말정산, 연금계좌\n", encoding="utf-8")
+    make_image(clip_dir / "썸네일.png", color=(20, 33, 61),
+               size=(1200, 630))
+    make_image(clip_dir / "본문1.png", color=(200, 200, 200),
+               size=(800, 600))
+    make_image(clip_dir / "clip_cover.png", color=(0, 0, 0),
+               size=(1080, 1920))
+    (clip_dir / "clip.mp4").write_bytes(b"fake-mp4")
+    results_clip = import_source(clip_dir, root / "out-clip",
+                                 blog_hint="buyi-canvas")
+    check("클립 포함 1편 가져옴", len(results_clip) == 1)
+    rc = results_clip[0]
+    pkg_c = load_package(rc.path)
+    check("대표 이미지는 가로형 썸네일",
+          Image.open(rc.path / "thumb.png").size == (1200, 630))
+    check("클립 커버는 clip_cover로 분리",
+          (rc.path / "clip_cover.png").is_file()
+          and Image.open(rc.path / "clip_cover.png").size == (1080, 1920)
+          and pkg_c.meta.get("clip", {}).get("cover") == "clip_cover.png")
+    check("클립 커버가 본문에 안 들어감",
+          pkg_c.body_images == ["body_1.png"], str(pkg_c.body_images))
+    check("클립 커버 제외 경고",
+          any("클립 커버" in w for w in rc.warnings), str(rc.warnings))
+
     print("[이미 패키지인 폴더는 그대로 복사]")
     results3 = import_source(r.path, root / "out3")
     check("패키지 복사", len(results3) == 1

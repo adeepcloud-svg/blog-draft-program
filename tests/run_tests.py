@@ -118,6 +118,25 @@ with tempfile.TemporaryDirectory() as tmp:
           and _Image.open(out).tobytes()
           == cover.resize((900, 600)).tobytes())
 
+# 실사용 회귀 (2026-12-19 부의 캔버스): 이미 가져온 패키지의
+# thumb.png가 클립 커버(세로형)와 같은 이미지면, 다시 가져오지
+# 않아도 검증 단계에서 가로형 이미지로 교체해야 한다.
+with tempfile.TemporaryDirectory() as tmp:
+    d = variant(tmp + "clip")
+    from PIL import Image as _Img
+    _Img.new("RGB", (1080, 1920), (0, 0, 0)).save(d / "thumb.png")
+    shutil.copy2(d / "thumb.png", d / "clip_cover.png")
+    (d / "clip.mp4").write_bytes(b"fake-mp4")
+    meta = (d / "meta.yaml").read_text(encoding="utf-8")
+    (d / "meta.yaml").write_text(
+        meta + "clip:\n  file: clip.mp4\n  title: 클립 제목\n"
+               "  cover: clip_cover.png\n  ai_generated: true\n",
+        encoding="utf-8")
+    pkg_clip = load_package(d)
+    check("썸네일이 클립 커버와 같으면 가로형으로 교체",
+          pkg_clip.thumbnail.get("image") == "body_1.png"
+          and any("클립 커버" in w for w in pkg_clip.warnings))
+
 blocks, warnings = parse_post("| a | b |\n|---|---|\n| 1 |  |\n")
 check("표 빈 셀 자동수정(경고 없음)", warnings == [])
 check("표 구조 보존+빈 셀 채움", blocks[0].rows == [["a", "b"], ["1", "—"]])

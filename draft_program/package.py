@@ -55,6 +55,74 @@ BLOGS = {
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 POSITIONS = {"left", "center", "bottom"}
 
+# 클립/릴스 커버로 보이는 이미지 이름. 대표 이미지(블로그 썸네일)는
+# 가로형이어야 하는데, 클립 커버(세로형)가 이름의 "cover"에 걸려
+# 썸네일로 뽑히는 사고가 있었다 (2026-12-19 부의 캔버스 연말정산:
+# clip_cover가 썸네일.png보다 이름순으로 앞서 대표 이미지가 됐다).
+CLIP_IMAGE_KEYWORDS = ("clip", "클립", "reels", "릴스", "shorts", "쇼츠")
+
+
+def is_clip_image_name(name: str | Path) -> bool:
+    """파일명이 클립/릴스 커버로 보이면 True."""
+    stem = Path(str(name)).stem.lower()
+    return any(k in stem for k in CLIP_IMAGE_KEYWORDS)
+
+
+def image_size(path: str | Path) -> tuple[int, int] | None:
+    """이미지 (폭, 높이). 못 읽으면 None."""
+    try:
+        from PIL import Image
+        with Image.open(path) as img:
+            return img.size
+    except Exception:
+        return None
+
+
+def thumb_name_rank(path: str | Path) -> int:
+    """썸네일 이름 순위: 0=정확한 이름, 1=썸네일/대표 포함,
+    2=cover 포함, 3=이름으로는 썸네일이 아님."""
+    stem = Path(str(path)).stem.lower()
+    if stem in ("thumb", "thumbnail", "썸네일", "대표이미지", "대표"):
+        return 0
+    if any(k in stem for k in ("thumb", "thumbnail", "썸네일", "대표")):
+        return 1
+    if "cover" in stem:
+        return 2
+    return 3
+
+
+def pick_thumb_image(candidates, require_named: bool = False):
+    """대표 이미지 후보 중 블로그 썸네일로 쓸 1장을 고른다.
+
+    클립/릴스 커버 이름과 생성물 thumb_final은 제외한다. 클립처럼
+    세로로 긴(높이/폭 >= 1.5) 이미지는 이름이 썸네일이어도 뒤로
+    미룬다 — 대표 이미지는 가로형 블로그 썸네일이어야 한다.
+    require_named면 이름 순위 2(cover)까지만 후보로 본다.
+    """
+    pool = []
+    for p in candidates:
+        p = Path(p)
+        if p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        if is_clip_image_name(p.name) or p.stem.lower() == "thumb_final":
+            continue
+        rank = thumb_name_rank(p)
+        if require_named and rank > 2:
+            continue
+        size = image_size(p)
+        clip_like_vertical = bool(
+            size and size[0] and size[1] / size[0] >= 1.5)
+        vertical = bool(size and size[1] > size[0])
+        try:
+            file_size = p.stat().st_size
+        except OSError:
+            file_size = 0
+        pool.append(((clip_like_vertical, rank, vertical,
+                      -file_size, p.name), p))
+    if not pool:
+        return None
+    return min(pool, key=lambda item: item[0])[1]
+
 # blog 값 별칭: 한글명·도메인·계정명을 영문 키로 정규화한다.
 # 주의: bbanghoon2(부의 캔버스 네이버)와 0bbang2(낙찰해적단 티스토리)는
 # 다른 블로그다. 부분 문자열이 겹치므로 긴 별칭부터 검사한다.
@@ -183,9 +251,9 @@ def _body_image_candidates(root: Path,
             if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
                 continue
             stem = p.stem.lower()
-            if any(k in stem for k in ("thumb", "썸네일", "대표",
-                                       "cover", "thumbnail",
-                                       "clip_cover")):
+            if is_clip_image_name(p.name) or any(
+                    k in stem for k in ("thumb", "썸네일", "대표",
+                                        "cover", "thumbnail")):
                 continue
             try:
                 rel = p.relative_to(root).as_posix()
@@ -292,21 +360,29 @@ class Package:
 def _find_thumb_image(root: Path) -> str | None:
     """썸네일 원본 후보: thumb/썸네일/대표/cover 이름의 이미지.
 
-    하위 폴더에 있으면 root 기준 상대경로로 돌려준다.
+    클립 커버(clip_cover 등 세로형)는 제외하고 가로형 블로그
+    썸네일을 우선한다 (pick_thumb_image). 하위 폴더에 있으면
+    root 기준 상대경로로 돌려준다.
     """
     folders = [root] + sorted(
         d for d in root.iterdir()
         if d.is_dir() and not d.name.startswith((".", "_")))
-    for folder in folders:
-        for p in sorted(folder.iterdir()):
-            if p.is_file() and p.suffix.lower() in IMAGE_EXTS and any(
-                    k in p.stem.lower() for k in
-                    ("thumb", "썸네일", "대표", "cover", "thumbnail")):
-                try:
-                    return p.relative_to(root).as_posix()
-                except ValueError:
-                    return p.name
-    return None
+    candidates = [p for folder in folders for p in sorted(folder.iterdir())
+                  if p.is_file()]
+    picked = pick_thumb_image(candidates, require_named=True)
+    if picked is None:
+        return None
+    try:
+        return picked.relative_to(root).as_posix()
+    except ValueError:
+        return picked.name
+
+
+def _hash_file(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _load_meta_file(root: Path, pkg: Package) -> Path | None:
@@ -610,6 +686,80 @@ def _validate(pkg: Package) -> None:
             warn.append(
                 f"썸네일 원본 이미지({image})가 없어 단색 배경으로 "
                 "썸네일을 만듭니다. 실제 이미지로 교체하면 더 좋습니다.")
+
+    # 썸네일이 클립 커버와 같은 이미지면 가로형으로 교체한다.
+    # 이미 가져온 패키지(thumb.png에 클립 커버가 복사된 경우)도
+    # 다시 가져오지 않고 고쳐지도록 검증 단계에서 잡는다
+    # (2026-12-19 부의 캔버스: 대표 이미지가 클립 세로 이미지였다).
+    _clip_meta = m.get("clip") if isinstance(m.get("clip"), dict) else {}
+    _cover_name = str(_clip_meta.get("cover") or "")
+    _thumb_path = root / str(thumb.get("image", "thumb.png"))
+    _cover_path = root / _cover_name if _cover_name else None
+    _same_as_clip = bool(
+        _cover_path is not None and _thumb_path.is_file()
+        and _cover_path.is_file()
+        and _hash_file(_thumb_path) is not None
+        and _hash_file(_thumb_path) == _hash_file(_cover_path))
+    _thumb_size = image_size(_thumb_path) if _thumb_path.is_file() else None
+    _clip_like_vertical = bool(
+        _thumb_size and _thumb_size[0]
+        and _thumb_size[1] / _thumb_size[0] >= 1.5)
+    if _same_as_clip or _clip_like_vertical \
+            or is_clip_image_name(str(thumb.get("image", ""))):
+        _found = _find_thumb_image(root)
+        _found_path = root / _found if _found else None
+        _found_size = image_size(_found_path) \
+            if _found_path is not None and _found_path.is_file() else None
+        if _found_size and _found_size[0] \
+                and _found_size[1] / _found_size[0] >= 1.5:
+            _found = None  # 교체 후보도 클립형 세로면 받지 않는다
+            _found_path = None
+        if _found and _found != str(thumb.get("image")) and not (
+                _cover_path is not None and _found_path is not None
+                and _found_path.is_file() and _cover_path.is_file()
+                and _hash_file(_found_path) == _hash_file(_cover_path)):
+            warn.append(
+                f"썸네일 원본 '{thumb.get('image')}'이 클립 커버와 같은 "
+                f"이미지라 가로형 썸네일 '{_found}'으로 바꿨습니다. "
+                "발행 전 대표 이미지를 확인하세요.")
+            thumb["image"] = _found
+        else:
+            # 이름 있는 가로형 썸네일이 없으면 본문/폴더 이미지 중
+            # 가로형(썸네일 비율 1200x630에 가까운 것)을 쓴다.
+            # 원래 가로 썸네일이 본문 이미지로 잘못 들어간 경우다.
+            _pool = []
+            _seen_names = set()
+            for _name in list(pkg.body_images) + [
+                    p.name for p in sorted(root.iterdir())
+                    if p.is_file()]:
+                if _name in _seen_names:
+                    continue
+                _seen_names.add(_name)
+                _p = root / _name
+                if not _p.is_file() \
+                        or _p.suffix.lower() not in IMAGE_EXTS \
+                        or is_clip_image_name(_name) \
+                        or _p.stem.lower() == "thumb_final" \
+                        or (_cover_path is not None
+                            and _hash_file(_p) == _hash_file(_cover_path)):
+                    continue
+                _size = image_size(_p)
+                if not _size or _size[0] < _size[1]:
+                    continue
+                _pool.append((abs(_size[0] / _size[1] - 1200 / 630),
+                              -_p.stat().st_size, _name))
+            if _pool:
+                _picked = min(_pool)[2]
+                warn.append(
+                    f"썸네일 원본 '{thumb.get('image')}'이 클립 커버와 "
+                    f"같은 이미지라 가로형 이미지 '{_picked}'으로 "
+                    "바꿨습니다. 발행 전 대표 이미지를 확인하세요.")
+                thumb["image"] = _picked
+            else:
+                warn.append(
+                    f"썸네일 원본 '{thumb.get('image')}'이 클립 커버와 "
+                    "같은 세로 이미지입니다. 가로형 블로그 썸네일로 "
+                    "교체하거나 원고를 다시 가져오세요.")
 
     # --- 본문 이미지 ---
     for name in pkg.body_images:

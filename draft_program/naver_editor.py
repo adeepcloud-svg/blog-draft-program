@@ -8,7 +8,10 @@
 HTML 단독이었다. 표 버튼은 기본 3x3만 넣고 행 늘리기(3->7행)와
 열 줄이기(3->2열)가 실화면에서 모두 실패했으므로(같은 날 부의
 캔버스·원더코드), 크기 조정은 붙여넣기가 아무것도 만들지 못했을
-때의 폴백으로만 쓴다. 붙여넣기가 텍스트로 박히면 실행취소로
+때의 폴백으로만 쓴다. 붙여넣기가 실패하면 사유를 로그에 남기고
+클립보드 재시도 -> 합성 paste 이벤트까지 시도한 뒤에야 폴백한다
+(원더코드 4x4 표가 사유 없이 크기 조정으로 넘어가 3열->4열에서
+중단된 2026-12-19 사고). 붙여넣기가 텍스트로 박히면 실행취소로
 본문이 원래대로 돌아온 것을 확인한 뒤에만 폴백하고, 못 되돌리면
 저장하지 않고 중단한다. 셀 수·내용이 원고와 어긋나면 중단한다.
 후보가 안 맞으면 엉뚱하게 입력하지 않고 DraftAbort로 중단한다.
@@ -1269,7 +1272,20 @@ def _set_windows_html_clipboard(html_text: str, plain_text: str) -> bool:
         kernel32 = ctypes.windll.kernel32
         user32.RegisterClipboardFormatW.restype = wintypes.UINT
         cf_html = user32.RegisterClipboardFormatW("HTML Format")
-        if not cf_html or not user32.OpenClipboard(None):
+        if not cf_html:
+            return False
+        # 다른 프로그램이 클립보드를 잠깐 잡고 있으면 OpenClipboard가
+        # 실패한다. 표 몇 개는 붙여넣기가 되고 하나만 안 되는
+        # 간헐 실패(2026-12-19 원더코드 4x4 표)의 유력한 원인이라
+        # 짧게 재시도한다.
+        import time
+        opened = False
+        for _ in range(6):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.25)
+        if not opened:
             return False
         try:
             user32.EmptyClipboard()
@@ -1301,11 +1317,19 @@ def _set_windows_html_clipboard(html_text: str, plain_text: str) -> bool:
 
 def _paste_via_clipboard(page, html_text: str,
                          plain_text: str | None = None) -> bool:
+    return _paste_via_clipboard_reason(page, html_text, plain_text)[0]
+
+
+def _paste_via_clipboard_reason(page, html_text: str,
+                                plain_text: str | None = None
+                                ) -> tuple[bool, str]:
     """클립보드에 text/html과 text/plain을 둘 다 넣고 Ctrl+V.
 
     HTML 단독 붙여넣기는 2026-12-19 실사용에서 텍스트로 박혔다.
     둘 다 넣는 방식이 공개 실측(표 7개 성공)과 엑셀 복사와 같다.
     윈도우에서는 네이티브 CF_HTML을 먼저 시도한다.
+    실패하면 (False, 사유)를 돌려준다 — 사유 없이 크기 조정
+    폴백으로 넘어가면 왜 붙여넣기가 안 됐는지 로그로 알 수 없다.
     """
     if plain_text is None:
         plain_text = re.sub(r"<[^>]+>", "\n", html_text)
@@ -1314,7 +1338,7 @@ def _paste_via_clipboard(page, html_text: str,
     if _set_windows_html_clipboard(html_text, plain_text):
         page.keyboard.press("Control+v")
         pace()
-        return True
+        return True, "윈도우 CF_HTML 클립보드"
     ctx = getattr(page, "context", None)
     if ctx is not None:
         try:
@@ -1336,17 +1360,25 @@ def _paste_via_clipboard(page, html_text: str,
             " })]); return true;"
             " } catch (e) { return false; } }",
             {"html": html_text, "plain": plain_text})
-    except Exception:
-        return False
+    except Exception as e:
+        return False, f"클립보드 쓰기 평가 실패: {e}"
     if ok is not True:
-        return False
+        return False, ("클립보드 쓰기 거부 (윈도우 CF_HTML 실패 + "
+                       "navigator.clipboard.write 거부 — 포커스/권한/"
+                       "클립보드 점유 가능)")
     page.keyboard.press("Control+v")
     pace()
-    return True
+    return True, "브라우저 클립보드 API"
 
 
 def _paste_via_event(page, html_text: str,
                      plain_text: str | None = None) -> bool:
+    return _paste_via_event_reason(page, html_text, plain_text)[0]
+
+
+def _paste_via_event_reason(page, html_text: str,
+                            plain_text: str | None = None
+                            ) -> tuple[bool, str]:
     """합성 paste 이벤트로 HTML+평문 전달 (클립보드 권한이 안 될 때)."""
     if plain_text is None:
         plain_text = re.sub(r"<[^>]+>", "\n", html_text)
@@ -1362,10 +1394,12 @@ def _paste_via_event(page, html_text: str,
             "  {clipboardData: dt, bubbles: true, cancelable: true});"
             " target.dispatchEvent(ev); return true; }",
             {"html": html_text, "plain": plain_text})
-    except Exception:
-        return False
+    except Exception as e:
+        return False, f"합성 paste 이벤트 평가 실패: {e}"
     pace()
-    return ok is True
+    if ok is True:
+        return True, "합성 paste 이벤트"
+    return False, "합성 paste 이벤트 대상 없음/거부"
 
 
 def _last_table_texts(page, count: int | None = None) -> list[str] | None:
@@ -1427,21 +1461,31 @@ def _norm_body(text: str) -> str:
     return " ".join(text.replace("\xa0", " ").split())
 
 
-def _try_paste_table(page, rows: list[list[str]], before: int,
-                     before_cells: int, log: RunLog) -> bool:
-    """정확한 크기 표 붙여넣기 시도. 성공 True, 무반응/복구 후 False.
+def _attempt_paste_table(page, rows: list[list[str]], before: int,
+                         before_cells: int, log: RunLog,
+                         method: str) -> tuple[str, str]:
+    """표 붙여넣기 1회 시도. (결과, 사유)를 돌려준다.
 
-    표가 생겼는데 크기·내용이 어긋나거나, 텍스트로 박힌 붙여넣기를
-    실행취소로 되돌리지 못하면 DraftAbort (깨진 본문 저장 방지).
+    결과: "ok" 표 삽입·검증 완료 / "dispatch_failed" 클립보드·이벤트
+    전달 자체 실패 / "no_reaction" 전달됐지만 표도 본문 변화도 없음 /
+    "contaminated" 텍스트로 박혔다가 실행취소로 복구됨.
+    표가 생겼는데 크기·내용이 어긋나거나 오염을 되돌리지 못하면
+    DraftAbort (깨진 본문 저장 방지).
     """
     n_rows, n_cols = len(rows), len(rows[0])
     flat = [c for row in rows for c in row]
     before_body = _norm_body(body_text(page))
     _focus_body_caret_end(page)
     plain_text = "\n".join("\t".join(row) for row in rows)
-    if not _paste_via_clipboard(page, _table_html(rows), plain_text):
-        return False
-    for _ in range(12):
+    if method == "event":
+        dispatched, reason = _paste_via_event_reason(
+            page, _table_html(rows), plain_text)
+    else:
+        dispatched, reason = _paste_via_clipboard_reason(
+            page, _table_html(rows), plain_text)
+    if not dispatched:
+        return "dispatch_failed", reason
+    for _ in range(20):
         if count_of(page, SELECTORS["table_block"]) > before:
             break
         page.wait_for_timeout(250)
@@ -1482,22 +1526,20 @@ def _try_paste_table(page, rows: list[list[str]], before: int,
                      "넣었습니다 — 발행 전 표 모양을 눈으로 확인하세요")
         pace()
         _move_to_end(page)
-        return True
+        return "ok", reason
     if tables_now != before:
         raise DraftAbort(
             f"표 붙여넣기 후 표 개수가 기대와 달라 중단합니다 "
             f"({before}개 -> {tables_now}개 — 저장하지 않음)")
     if _norm_body(body_text(page)) == before_body:
-        return False  # 무반응 -> 표 버튼 폴백
+        return "no_reaction", f"{reason}로 전달됐지만 표가 생기지 않음"
     # 텍스트로 박힘: 실행취소로 원래 본문으로 돌아오는지 확인한다.
     for _ in range(3):
         page.keyboard.press("Control+z")
         pace(0.6)
         if _norm_body(body_text(page)) == before_body:
-            log.warn("표 붙여넣기가 텍스트로 들어가 실행취소로 되돌렸고, "
-                     "표 버튼 방식으로 폴백합니다")
             _focus_body_caret_end(page)
-            return False
+            return "contaminated", "표가 아닌 텍스트로 들어가 실행취소로 복구"
     undo = first_visible(page, SELECTORS["undo_button"])
     if undo is not None:
         try:
@@ -1506,15 +1548,52 @@ def _try_paste_table(page, rows: list[list[str]], before: int,
         except Exception:
             pass
         if _norm_body(body_text(page)) == before_body:
-            log.warn("표 붙여넣기가 텍스트로 들어가 실행취소 버튼으로 "
-                     "되돌렸고, 표 버튼 방식으로 폴백합니다")
             _focus_body_caret_end(page)
-            return False
+            return "contaminated", "표가 아닌 텍스트로 들어가 실행취소 버튼으로 복구"
     raise DraftAbort(
         "표 붙여넣기가 표가 아닌 텍스트로 들어갔고 실행취소로도 "
         "되돌리지 못해 중단합니다 — 깨진 상태로 저장하지 않습니다. "
         "본문을 확인한 뒤 수동으로 다시 실행하세요")
 
+
+def _try_paste_table(page, rows: list[list[str]], before: int,
+                     before_cells: int, log: RunLog
+                     ) -> tuple[bool, str]:
+    """정확한 크기 표 붙여넣기 (1순위). (성공 여부, 실패 사유 요약).
+
+    붙여넣기가 1순위인 것은 v2.0.9부터였지만, 실패 사유를 남기지
+    않고 크기 조정 폴백으로 넘어가서 원더코드 4x4 표가 왜 크기
+    조정(3열->4열, 실화면 실패 이력)으로 갔는지 알 수 없었다
+    (2026-12-19). 이제 실패할 때마다 사유를 로그에 남기고, 표도
+    본문 변화도 없을 때만 안전하게 재시도한다: 클립보드 재시도
+    (포커스 재확보) -> 합성 paste 이벤트. 텍스트 오염을 복구한
+    경우에는 같은 붙여넣기를 반복하지 않고 폴백으로 넘긴다.
+    """
+    n_rows, n_cols = len(rows), len(rows[0])
+    reasons: list[str] = []
+    # clipboard -> clipboard(재시도) -> event 순서. dispatch_failed와
+    # no_reaction은 본문이 그대로라 재시도해도 중복이 생기지 않는다.
+    for attempt, method in enumerate(
+            ("clipboard", "clipboard", "event"), start=1):
+        outcome, reason = _attempt_paste_table(
+            page, rows, before, before_cells, log, method)
+        if outcome == "ok":
+            if reasons:
+                log.warn(
+                    f"표 {n_rows}행x{n_cols}열 붙여넣기 {attempt}번째 "
+                    f"시도({method})에서 성공했습니다. 앞선 실패: "
+                    + " / ".join(reasons))
+            return True, ""
+        reasons.append(f"{attempt}차 {method}: {reason}")
+        log.warn(f"표 {n_rows}행x{n_cols}열 붙여넣기 실패 "
+                 f"({attempt}차 {method}): {reason}")
+        if outcome == "contaminated":
+            break
+        pace(0.5)
+    summary = " / ".join(reasons)
+    log.warn(f"표 {n_rows}행x{n_cols}열 붙여넣기 최종 실패: {summary} "
+             "— 표 버튼+크기 조정 폴백으로 진행합니다")
+    return False, summary
 
 def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
     """표 1개를 에디터에 넣는다.
@@ -1532,8 +1611,24 @@ def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
     before = count_of(page, SELECTORS["table_block"])
     _, before_cells = _cell_locator(page)
 
-    if _try_paste_table(page, rows, before, before_cells, log):
+    pasted, paste_reason = _try_paste_table(
+        page, rows, before, before_cells, log)
+    if pasted:
         return
+    try:
+        _input_table_fallback(page, rows, before, before_cells, log)
+    except DraftAbort as e:
+        # 크기 조정 폴백이 실패하면 붙여넣기가 왜 안 됐는지도
+        # 중단 사유에 함께 남긴다 (로그 파일만 봐도 원인 파악 가능).
+        raise DraftAbort(
+            f"{e} (붙여넣기 실패 사유: {paste_reason})") from e
+
+
+def _input_table_fallback(page, rows: list[list[str]], before: int,
+                          before_cells: int, log: RunLog) -> None:
+    """표 버튼 폴백: 행/열 입력칸·격자·기본 3x3 크기 조정 -> 셀 타이핑."""
+    n_rows, n_cols = len(rows), len(rows[0])
+    needed = n_rows * n_cols
     _focus_body_caret_end(page)
     if not _click_tool(page, "table_button"):
         raise DraftAbort(

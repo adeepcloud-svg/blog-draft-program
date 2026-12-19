@@ -38,7 +38,9 @@ from .markdown_parse import (clean_blocks, clean_title, extract_related,
                              merge_related, parse_post, sanitize_tags,
                              split_title_lines)
 from .package import (BLOGS, IMAGE_EXTS, find_manuscript_file,
-                      find_post_file, load_package, normalize_blog)
+                      find_post_file, image_size, is_clip_image_name,
+                      load_package, normalize_blog, pick_thumb_image,
+                      thumb_name_rank)
 
 # 변환 함수들은 convert.py로 옮겼다. 기존 import 경로 유지용 재노출.
 __all__ = ["DOC_EXTS", "GUIDE_KEYWORDS", "document_to_markdown",
@@ -453,15 +455,53 @@ def _convert_unit(unit: Path, out_root: Path,
         warnings.append("블로그를 자동 감지하지 못해 부의 캔버스로 정했습니다. "
                         "meta.yaml의 blog 값을 확인하세요.")
 
-    # 이미지: 썸네일 후보 + 본문 이미지
+    # 이미지: 클립 커버(세로형)를 먼저 가려내고, 대표 이미지는
+    # 가로형 블로그 썸네일만 고른다. 예전에는 clip_cover가 이름의
+    # "cover"에 걸리고 이름순으로도 앞서 대표 이미지가 됐다
+    # (2026-12-19 부의 캔버스 연말정산).
     images = sorted([p for p in files if p.suffix.lower() in IMAGE_EXTS],
                     key=lambda p: p.name)
-    thumb_src = next((p for p in images if any(
-        k in p.stem.lower() for k in
-        ("thumb", "썸네일", "대표", "cover", "thumbnail"))), None)
-    if thumb_src is None and images:
-        thumb_src = max(images, key=lambda p: p.stat().st_size)
-        warnings.append(f"썸네일 원본을 '{thumb_src.name}'으로 추정했습니다.")
+    clip_mp4_src = next((p for p in files
+                         if p.suffix.lower() == ".mp4"), None)
+    clip_named = [p for p in images if is_clip_image_name(p.name)]
+    clip_cover_src = None
+    if clip_named:
+        # 클립 이름 이미지 중 세로형·큰 것을 커버로 본다
+        clip_cover_src = max(
+            clip_named,
+            key=lambda p: (bool(image_size(p)
+                                and image_size(p)[1] > image_size(p)[0]),
+                           p.stat().st_size))
+    elif clip_mp4_src is not None:
+        # 이름에 clip이 없어도, 클립 영상이 있고 썸네일 이름이 아닌
+        # 세로로 긴 이미지는 클립 커버로 본다
+        vertical = []
+        for p in images:
+            size = image_size(p)
+            if size and size[0] and size[1] / size[0] >= 1.5 \
+                    and thumb_name_rank(p) > 2:
+                vertical.append(p)
+        if vertical:
+            clip_cover_src = max(vertical,
+                                 key=lambda p: p.stat().st_size)
+    if clip_cover_src is not None:
+        warnings.append(
+            f"클립 커버로 보이는 이미지 '{clip_cover_src.name}'은 "
+            "대표/본문 이미지에서 제외했습니다.")
+    thumb_candidates = [p for p in images if p is not clip_cover_src]
+    thumb_src = pick_thumb_image(thumb_candidates, require_named=True)
+    if thumb_src is None:
+        # 이름 있는 썸네일이 없으면 가로형 중 가장 큰 것으로 추정.
+        # 세로형·클립 이미지만 있으면 단색 배경으로 간다 (클립 커버를
+        # 대표 이미지로 쓰지 않는다).
+        horizontal = [p for p in thumb_candidates
+                      if not is_clip_image_name(p.name)
+                      and image_size(p)
+                      and image_size(p)[0] >= image_size(p)[1]]
+        if horizontal:
+            thumb_src = max(horizontal, key=lambda p: p.stat().st_size)
+            warnings.append(
+                f"썸네일 원본을 '{thumb_src.name}'으로 추정했습니다.")
     import hashlib as _hl
     def _h(p):
         try:
@@ -469,11 +509,15 @@ def _convert_unit(unit: Path, out_root: Path,
         except OSError:
             return str(p)
     _seen = {_h(thumb_src)} if thumb_src is not None else set()
+    if clip_cover_src is not None:
+        _seen.add(_h(clip_cover_src))
     body_srcs = []
     for p in images:
-        if p is thumb_src or _h(p) in _seen:
-            if p is not thumb_src:
-                warnings.append(f"중복 이미지를 제외했습니다: {p.name}")
+        if p is thumb_src or p is clip_cover_src \
+                or is_clip_image_name(p.name):
+            continue
+        if _h(p) in _seen:
+            warnings.append(f"중복 이미지를 제외했습니다: {p.name}")
             continue
         _seen.add(_h(p))
         body_srcs.append(p)
@@ -585,11 +629,10 @@ def _convert_unit(unit: Path, out_root: Path,
         for _k in ("highlight", "position"):
             if _existing_thumb.get(_k):
                 meta["thumbnail"][_k] = _existing_thumb[_k]
-    clip_src = next((p for p in files if p.suffix.lower() == ".mp4"), None)
+    clip_src = clip_mp4_src
     if clip_src is not None and BLOGS.get(blog, {}).get("platform") == "naver":
         shutil.copy2(clip_src, dest / "clip.mp4")
-        cover = next((p for p in files if "clip" in p.stem.lower()
-                      and p.suffix.lower() in IMAGE_EXTS), None)
+        cover = clip_cover_src
         clip_meta = {
             "file": "clip.mp4",
             "title": guide_info["clip_title"] or title,
