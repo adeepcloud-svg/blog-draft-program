@@ -1,11 +1,12 @@
 """네이버 스마트에디터 ONE 새 글 입력 → 임시저장까지만.
 
-표 입력은 GitHub 공개 레퍼런스(Johnhyeon/naver-blog-mcp, MIT)의
-실측 결론을 따른다: 스마트에디터 ONE은 HTML 편집 모드가 없지만 리치
-텍스트 붙여넣기는 받아 `<table>`이 se-table 컴포넌트로 살아나므로,
-클립보드 HTML 붙여넣기가 1차 경로이고 툴바 클릭은 최후수단이다.
-붙여넣기가 아무것도 만들지 못했을 때만 표 버튼+경계 + 버튼으로
-폴백하고, 텍스트로 박히거나 셀 수·내용이 어긋나면 중단한다.
+표 입력은 붙여넣기를 쓰지 않는다. 실사용(2026-12-19, 원더코드
+표 6개 원고)에서 스마트에디터가 HTML 표 붙여넣기를 거부해 셀
+텍스트가 본문에 그대로 박혔고 Ctrl+Z로도 되돌리지 못해 실행이
+중단됐다. 그래서 표 버튼 클릭 -> 행/열 입력칸 또는 격자 선택
+(없으면 기본 3x3 삽입 후 경계 + 버튼 등으로 크기 조정) ->
+셀 단위 직접 타이핑만 쓴다. 붙여넣기 경로는 표 입력에서 제거했다.
+셀 수·내용이 원고와 어긋나면 저장하지 않고 중단한다.
 후보가 안 맞으면 엉뚱하게 입력하지 않고 DraftAbort로 중단한다.
 
 카테고리·주제·태그는 에디터 본화면에 없고 발행 설정 패널 안에 있다
@@ -1129,9 +1130,11 @@ def _try_grid_picker(page, n_rows: int, n_cols: int) -> bool:
         grid_cols = int(total ** 0.5)
         if grid_cols * grid_cols != total:
             continue
-        if n_rows > grid_cols or n_cols > grid_cols:
-            continue
-        target = loc.nth((n_rows - 1) * grid_cols + (n_cols - 1))
+        # 격자보다 큰 표는 격자 최대 크기로 먼저 넣고, 모자란
+        # 행/열은 크기 조정 단계(경계 + 버튼 등)에서 늘린다.
+        pick_rows = min(n_rows, grid_cols)
+        pick_cols = min(n_cols, grid_cols)
+        target = loc.nth((pick_rows - 1) * grid_cols + (pick_cols - 1))
         try:
             if hasattr(target, "hover"):
                 target.hover()
@@ -1144,74 +1147,10 @@ def _try_grid_picker(page, n_rows: int, n_cols: int) -> bool:
     return False
 
 
-# ---------------------------------------------------------------- 표 붙여넣기
-# GitHub 레퍼런스(Johnhyeon/naver-blog-mcp, MIT) 실측: 클립보드 HTML
-# 붙여넣기가 1차 경로다. `<table>` -> se-table 컴포넌트로 살아나고
-# headless에서도 붙는다. 툴바 클릭(표 버튼+경계 +)은 최후수단 폴백.
-# "붙여넣기 표 깨짐 전례"는 검증으로 막는다: 붙여넣은 뒤 표 개수·
-# 셀 수·셀 내용을 원고와 대조하고, 어긋나면 저장하지 않고 중단한다.
-# 아무것도 안 들어갔을 때만 표 버튼+셀 입력 방식으로 폴백한다.
-# 성공 판정은 본문 길이가 아니라 문서 전체(표/컴포넌트 수+텍스트)로
-# 본다 — 표는 별도 컴포넌트라 본문만 보면 무반응으로 오판한다.
-#
-# 실사용 회귀 (2026-12-18, 원더코드 표 6개 원고): 클립보드에
-# text/html과 함께 text/plain(TSV)을 넣어 뒀더니, 에디터가 HTML 표
-# 변환을 거부한 경우 TSV 텍스트가 본문에 그대로 박혔고 오염 감지가
-# 폴백 없이 전체 실행을 중단시켰다. 그래서 (1) 클립보드에는 HTML만
-# 넣고(TSV 금지), (2) 스타일 있는 HTML이 거부되면 장식 없는 단순
-# <table> HTML로 다시 시도하고, (3) 텍스트로 박힌 경우 Ctrl+Z로
-# 되돌려 본문이 원상복구됐는지 검증한 뒤에야 다음 시도/표 버튼+
-# 셀 입력 폴백으로 넘어간다. 되돌리기가 안 되면 기존처럼 중단한다
-# (깨진 본문 저장 방지 원칙은 그대로).
-
-def _table_html(rows: list[list[str]], preset: dict | None = None,
-                simple: bool = False) -> str:
-    """엑셀에서 복사한 표와 같은 모양의 HTML.
-
-    스마트에디터는 임의 HTML보다 엑셀/시트 클립보드 표를 표
-    컴포넌트로 변환하는 경로가 안정적이라, StartFragment 표시와
-    colgroup·tbody·border 속성을 갖춘 형태로 만든다.
-
-    simple=True면 장식(스타일·colgroup·th·StartFragment)을 전부 뺀
-    맨 <table><tr><td>만 만든다. 스타일 있는 HTML이 에디터
-    새니타이저에 걸려 표 변환이 거부되는 경우의 2차 시도용이다.
-    """
-    if simple:
-        parts = ["<table><tbody>"]
-        for row in rows:
-            parts.append("<tr>")
-            for cell in row:
-                text = _html.escape(cell).replace("\n", "<br>") or "&nbsp;"
-                parts.append(f"<td>{text}</td>")
-            parts.append("</tr>")
-        parts.append("</tbody></table>")
-        return "".join(parts)
-    n_cols = len(rows[0]) if rows else 0
-    width = max(80, 720 // max(n_cols, 1))
-    _t = (preset or {}).get("table") or {}
-    _fs = _t.get("font_size_px", 14)
-    _pad = _t.get("cell_padding", "8px 10px")
-    _border = _t.get("border_color", "#d9d9d9")
-    _head_bg = _t.get("header_bg", "#f5f6f7")
-    cell_style = (f"border:1px solid {_border};padding:{_pad};"
-                  f"font-size:{_fs}px;line-height:1.45;vertical-align:top;")
-    head_style = cell_style + f"background-color:{_head_bg};font-weight:bold;"
-    parts = ["<!--StartFragment-->",
-             '<table border="1" cellpadding="0" cellspacing="0" '
-             'style="border-collapse:collapse;width:100%;">',
-             "<colgroup>"]
-    parts += [f'<col width="{width}">' for _ in range(n_cols)]
-    parts.append("</colgroup><tbody>")
-    for r, row in enumerate(rows):
-        tag = "th" if r == 0 else "td"
-        style = head_style if r == 0 else cell_style
-        parts.append("<tr>")
-        for cell in row:
-            text = _html.escape(cell).replace("\n", "<br>") or "&nbsp;"
-            parts.append(f'<{tag} width="{width}" style="{style}">{text}</{tag}>')
-        parts.append("</tr>")
-    parts.append("</tbody></table><!--EndFragment-->")
-    return "".join(parts)
+# ---------------------------------------------------------------- 표 입력
+# 표는 붙여넣지 않는다 (2026-12-19 실사용: HTML 표 붙여넣기가
+# 텍스트로 박히고 Ctrl+Z 복구도 실패). 표 버튼 -> 행/열 선택 ->
+# 셀 단위 직접 타이핑만 쓴다. 아래 붙여넣기 헬퍼는 불릿 전용이다.
 
 def _focus_body_caret_end(page) -> None:
     """본문 마지막 텍스트 영역(표 셀 제외) 끝으로 커서를 옮긴다."""
@@ -1233,6 +1172,7 @@ def _focus_body_caret_end(page) -> None:
     except Exception:
         pass
     pace(0.3)
+
 
 
 def _paste_via_clipboard(page, html_text: str) -> bool:
@@ -1272,6 +1212,7 @@ def _paste_via_clipboard(page, html_text: str) -> bool:
     return True
 
 
+
 def _paste_via_event(page, html_text: str) -> bool:
     """합성 paste 이벤트로 HTML 표 전달 (클립보드 권한이 안 될 때).
 
@@ -1295,6 +1236,7 @@ def _paste_via_event(page, html_text: str) -> bool:
     return ok is True
 
 
+
 def _last_table_texts(page) -> list[str] | None:
     """마지막 표의 셀 텍스트 목록. 못 읽으면 None."""
     try:
@@ -1311,124 +1253,6 @@ def _last_table_texts(page) -> list[str] | None:
         return None
     return [str(t).strip() for t in texts]
 
-
-def _wait_table(page, before_tables: int) -> int:
-    """표 컴포넌트가 생길 때까지 잠깐 기다리고 현재 표 개수를 반환."""
-    for _ in range(5):
-        if count_of(page, SELECTORS["table_block"]) > before_tables:
-            break
-        page.wait_for_timeout(500)
-    return count_of(page, SELECTORS["table_block"])
-
-
-def _paste_contaminated(page, before_text: str, probe: str) -> bool:
-    """표 없이 셀 텍스트만 본문에 박혔는지 판정."""
-    after_text = body_text(page)
-    if probe and probe not in before_text and probe in after_text:
-        return True
-    return len(after_text) > len(before_text) + 2
-
-
-def _undo_paste(page, before_text: str, probe: str,
-                before_tables: int) -> bool:
-    """텍스트로 박힌 붙여넣기를 Ctrl+Z로 되돌리고 원상복구를 검증.
-
-    오염이 확인된 경우에만 호출한다. 한 번씩 되돌리며 오염이
-    사라지는 즉시 멈춰서, 이전 블록 입력까지 되돌리는 사고를
-    막는다. 최대 3회(붙여넣기가 여러 문단으로 쪼개진 경우 대비).
-    표 개수가 붙여넣기 전과 같고 본문이 원상복구됐을 때만 True.
-    """
-    for _ in range(3):
-        if not _paste_contaminated(page, before_text, probe):
-            break
-        page.keyboard.press("Control+z")
-        pace(0.5)
-        page.wait_for_timeout(300)
-    return (count_of(page, SELECTORS["table_block"]) == before_tables
-            and not _paste_contaminated(page, before_text, probe))
-
-
-def _validate_pasted_table(page, rows: list[list[str]], flat: list[str],
-                           before_tables: int, before_cells: int,
-                           tables_now: int, log: RunLog,
-                           how: str) -> bool:
-    """붙여넣어 생긴 표 1개가 원고와 정확히 같은지 검증."""
-    needed = sum(len(r) for r in rows)
-    if tables_now != before_tables + 1:
-        raise DraftAbort(
-            f"표 붙여넣기 후 표 개수가 기대와 달라 중단합니다 "
-            f"({before_tables}개 → {tables_now}개)")
-    _, cells_now = _cell_locator(page)
-    if cells_now - before_cells != needed:
-        raise DraftAbort(
-            f"붙여넣은 표 셀 수가 원고와 달라 중단합니다 "
-            f"(원고 {needed}칸, 화면 {cells_now - before_cells}칸 — "
-            "깨진 표는 저장하지 않음)")
-    texts = _last_table_texts(page)
-    if texts is not None and len(texts) == needed:
-        norm = lambda s: " ".join(s.split())  # noqa: E731
-        mismatch = [i for i, (a, b) in enumerate(zip(texts, flat))
-                    if norm(a) != norm(b)]
-        if mismatch:
-            raise DraftAbort(
-                f"붙여넣은 표 내용이 원고와 달라 중단합니다 "
-                f"({len(mismatch)}칸 불일치, 첫 불일치 {mismatch[0] + 1}번째 "
-                f"칸: 화면 {texts[mismatch[0]]!r} vs 원고 "
-                f"{flat[mismatch[0]]!r})")
-    log.warn(f"표는 {how} 붙여넣기로 넣었습니다 — 발행 전 표 "
-             "스타일(테두리·머리글)을 눈으로 확인하세요")
-    log.checklist("붙여넣은 표 스타일 확인 (테두리·머리글·열 너비)")
-    pace()
-    _move_to_end(page)
-    return True
-
-
-def _try_paste_table(page, rows: list[list[str]], before_tables: int,
-                     before_cells: int, log: RunLog, preset=None) -> bool:
-    """HTML 표 붙여넣기 시도 (여러 형식 순차 시도 + 오염 복구).
-
-    True: 표가 정확히 들어감 (셀 수·내용 검증 완료).
-    False: 표가 안 생겼고 본문도 깨끗함 — 표 버튼+셀 입력 폴백 안전.
-    DraftAbort: 표가 생겼는데 원고와 다르거나, 텍스트 오염을
-    되돌리지 못함 — 깨진 상태 저장 방지.
-    """
-    flat = [c.strip() for row in rows for c in row]
-    probe = next((c for c in flat if len(c) >= 4), "")
-    before_text = body_text(page)
-
-    # 시도 순서: 스타일 HTML 클립보드 -> 단순 HTML 클립보드 ->
-    # 단순 HTML 합성 paste 이벤트. 앞 시도가 텍스트로 박히면
-    # Ctrl+Z로 되돌려 검증한 뒤에만 다음 시도로 넘어간다.
-    styled = _table_html(rows, preset)
-    simple = _table_html(rows, preset, simple=True)
-    attempts = [
-        ("클립보드 HTML", lambda: _paste_via_clipboard(page, styled)),
-        ("클립보드 단순 HTML", lambda: _paste_via_clipboard(page, simple)),
-        ("paste 이벤트", lambda: _paste_via_event(page, simple)),
-    ]
-    tried = []
-    for how, attempt in attempts:
-        _focus_body_caret_end(page)
-        if not attempt():
-            continue
-        tried.append(how)
-        tables_now = _wait_table(page, before_tables)
-        if tables_now > before_tables:
-            return _validate_pasted_table(
-                page, rows, flat, before_tables, before_cells,
-                tables_now, log, how)
-        if _paste_contaminated(page, before_text, probe):
-            if not _undo_paste(page, before_text, probe, before_tables):
-                raise DraftAbort(
-                    "표 붙여넣기가 표가 아닌 텍스트로 들어갔고 "
-                    "Ctrl+Z로도 되돌리지 못했습니다 — 깨진 상태로 "
-                    "저장하지 않고 중단합니다. 본문을 확인한 뒤 "
-                    "수동으로 다시 실행하세요")
-            log.warn(f"표 {how} 붙여넣기가 텍스트로 들어가 "
-                     "Ctrl+Z로 되돌렸습니다 — 다음 방식으로 재시도합니다")
-    log.warn(f"표 붙여넣기({', '.join(tried) or '시도 실패'})로 "
-             "표가 생기지 않아 표 버튼+셀 입력 방식으로 진행합니다")
-    return False
 
 
 def _dump_table_controls(page, log: RunLog) -> None:
@@ -1453,13 +1277,15 @@ def _dump_table_controls(page, log: RunLog) -> None:
 
 
 def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
-    """표 1개를 에디터에 넣는다.
+    """표 1개를 에디터에 넣는다. 붙여넣기는 쓰지 않는다.
 
-    1순위(GitHub 레퍼런스 실측): 클립보드 HTML 붙여넣기. 표 크기와
-    무관하게 한 번에 들어가고 셀 수·내용을 검증한다.
-    붙여넣기가 아무것도 만들지 못했을 때만 폴백: 표 버튼(3×3 삽입)
-    -> 왼쪽 경계 +로 행, 위쪽 경계 +로 열을 늘려 셀 단위 입력.
-    크기를 못 맞추면 중단한다.
+    순서: 본문 끝으로 커서 이동 -> 표 버튼 클릭 -> 행/열 입력칸이
+    있으면 크기 지정+확인, 격자 선택 레이어면 원하는 크기 클릭,
+    기본 3x3이 바로 들어가면 경계 + 버튼 등으로 크기 조정 ->
+    셀 단위 직접 타이핑 -> 셀 수·내용 검증. 크기를 못 맞추거나
+    내용이 어긋나면 저장하지 않고 중단한다.
+    (2026-12-19 실사용: HTML 표 붙여넣기가 텍스트로 박히고
+    Ctrl+Z 복구도 실패해 붙여넣기 경로를 제거했다.)
     """
     rows = [[plain(c) for c in row] for row in block.rows]
     n_rows, n_cols = len(rows), len(rows[0])
@@ -1467,11 +1293,10 @@ def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
     before = count_of(page, SELECTORS["table_block"])
     _, before_cells = _cell_locator(page)
 
-    if _try_paste_table(page, rows, before, before_cells, log, preset):
-        return
+    _focus_body_caret_end(page)
     if not _click_tool(page, "table_button"):
         raise DraftAbort(
-            "표 붙여넣기도, 표 삽입 컨트롤도 찾지 못해 중단합니다 "
+            "표 삽입 버튼을 찾지 못해 중단합니다 "
             "(probe 명령으로 화면을 덤프해 셀렉터를 확정하세요)")
     pace()
     # 행/열 입력칸이 있으면 크기를 지정하고 확인을 누른다.
@@ -1541,6 +1366,22 @@ def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
             f"표 셀 수가 원고와 달라 중단합니다 (원고 {needed}칸, 화면 "
             f"{cells_now - before_cells}칸 — 빈 행/열이 남는 표는 "
             "저장하지 않음)")
+    # 셀 내용 검증: 화면에서 읽히면 원고와 대조한다. 타이핑이 셀에
+    # 안 들어갔거나 엉뚱한 칸에 들어간 경우를 저장 전에 잡는다.
+    texts = _last_table_texts(page)
+    if texts is not None and len(texts) == needed:
+        norm = lambda t: " ".join(t.replace("\xa0", " ").split())  # noqa: E731
+        mismatch = [i for i, (a, b) in enumerate(zip(texts, flat))
+                    if norm(a) != norm(b)]
+        if mismatch:
+            raise DraftAbort(
+                f"표 셀 내용이 원고와 달라 중단합니다 "
+                f"({len(mismatch)}칸 불일치, 첫 불일치 "
+                f"{mismatch[0] + 1}번째 칸: 화면 "
+                f"{texts[mismatch[0]]!r} vs 원고 {flat[mismatch[0]]!r} "
+                "— 깨진 표는 저장하지 않음)")
+    log.warn(f"표 {n_rows}행x{n_cols}열을 표 버튼+셀 직접 입력으로 "
+             "넣었습니다 — 발행 전 표 모양을 눈으로 확인하세요")
     pace()
     _move_to_end(page)
 

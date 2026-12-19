@@ -305,11 +305,16 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
         page.table_blocks = 1 if state["rows"] else 0
         page._sync_counts()
 
+    def make_cell(page):
+        cell = el(selectors={".se-table td"}, on_right_click=show_menu)
+        cell["on_click"] = lambda pg, c=cell: setattr(pg, "_active_cell", c)
+        page.elements.append(cell)
+        return cell
+
     def insert_default(page):  # 표 버튼 -> 기본 3×3
         state["rows"], state["cols"] = 3, 3
         for _ in range(9):
-            page.elements.append(el(selectors={".se-table td"},
-                                    on_right_click=show_menu))
+            make_cell(page)
         sync(page)
 
     def show_menu(page):
@@ -320,8 +325,7 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
     def add_row(page):
         state["rows"] += 1
         for _ in range(state["cols"]):
-            page.elements.append(el(selectors={".se-table td"},
-                                    on_right_click=show_menu))
+            make_cell(page)
         for e in page.elements:
             if e["text"] == "아래에 행 추가":
                 e["visible"] = False
@@ -438,6 +442,14 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
             page.typed_text = page.typed_text.replace(
                 pending.pop("chunk"), "", 1)
     page.keyboard.press = press_paste
+    orig_type = page.keyboard.type
+
+    def type_into_cell(text, delay=0):
+        orig_type(text, delay)
+        cell = getattr(page, "_active_cell", None)
+        if cell is not None:
+            cell["text"] += text
+    page.keyboard.type = type_into_cell
     if edge_handle:
         def handle_click(x, y):
             # 실측: 왼쪽 경계 + 버튼, 맨 아래 +를 누르면 행 추가
@@ -505,64 +517,92 @@ check("표 8×3: 왼쪽 경계 맨 아래 + 버튼으로 행 추가 (실측 방�
       state == {"rows": 8, "cols": 3} and page.mouse_clicks
       and all(x < 100 for x, _y in page.mouse_clicks))
 
-# v1.10.0: GitHub 레퍼런스 실측대로 클립보드 HTML 붙여넣기가 1순위
-page, state = table_page(with_add_row=False, paste="ok",
-                         with_table_button=False)
-naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
-check("표 8×3: HTML 붙여넣기 (셀 내용 검증)",
-      state == {"rows": 8, "cols": 3}
-      and "button[aria-label*='표']" not in page.clicks)
-
-page, state = table_page(with_add_row=False, paste="wrong",
-                         with_table_button=False)
-try:
-    naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
-                              log_tmp())
-    check("표 붙여넣기 셀 수 불일치 시 중단(깨진 표 저장 방지)", False)
-except DraftAbort:
-    check("표 붙여넣기 셀 수 불일치 시 중단(깨진 표 저장 방지)", True)
-
-# 실사용 회귀 (2026-12-18): 붙여넣기가 텍스트로 박혀도 Ctrl+Z로
-# 되돌리고 표 버튼+셀 입력으로 폴백해야 한다 (전체 중단 금지).
-page, state = table_page(with_add_row=False, paste="text",
-                         with_table_button=False)
-try:
-    naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
-                              log_tmp())
-    check("표 텍스트 오염+표 버튼 없음: 중단", False)
-except DraftAbort as e:
-    check("표 텍스트 오염+표 버튼 없음: 본문 복구 후 중단",
-          "삽입 컨트롤" in str(e) and "r0c0" not in page.typed_text)
-
+# v2.0.8: 표 붙여넣기 제거 (2026-12-19 실사용: HTML 표가 텍스트로
+# 박히고 Ctrl+Z 복구도 실패). 표 버튼+셀 직접 입력만 쓴다.
 page, state = table_page(with_add_row=True, paste="text",
                          with_table_button=True)
 naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
-check("표 텍스트 오염: undo 후 표 버튼+셀 입력 폴백 (중복 없음)",
+check("표 8×3: 붙여넣기 없이 표 버튼+셀 입력 (오염·중복 없음)",
       state == {"rows": 8, "cols": 3}
+      and "Control+v" not in page.keys
       and page.typed_text.count("r0c0") == 1
       and page.typed_text.count("r7c2") == 1)
 
-page, state = table_page(with_add_row=False, paste="simple_ok",
-                         with_table_button=False)
-naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
-check("표 스타일 HTML 거부 시 단순 HTML 재시도로 표 생성",
-      state == {"rows": 8, "cols": 3}
-      and "r0c0" not in page.typed_text)
-
-# 붙여넣기 1순위: 표 버튼이 있어도 붙여넣기가 되면 버튼을 누르지 않는다
 page, state = table_page(with_add_row=False, paste="ok",
-                         with_table_button=True)
-naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
-check("표 8×3: 붙여넣기 1순위 (표 버튼 미클릭, 경계 + 미사용)",
-      state == {"rows": 8, "cols": 3}
-      and "button[aria-label*='표']" not in page.clicks
-      and not page.mouse_clicks)
+                         with_table_button=False)
+try:
+    naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
+                              log_tmp())
+    check("표 버튼 없으면 중단(붙여넣기로 우회 안 함)", False)
+except DraftAbort as e:
+    check("표 버튼 없으면 중단(붙여넣기로 우회 안 함)",
+          "표 삽입 버튼" in str(e) and "r0c0" not in page.typed_text
+          and "Control+v" not in page.keys)
 
-# 붙여넣기가 아무것도 못 만들면 표 버튼+경계 방식으로 폴백
-page, state = table_page(with_add_row=False, edge_handle=True, paste=None)
+# 격자 선택 레이어: 표 버튼 -> 5x5 격자에서 크기 클릭 (8행은 격자
+# 최대 5행으로 넣고 경계 +로 늘림)
+def grid_table_page():
+    page, state = table_page(with_add_row=False, edge_handle=True,
+                             with_table_button=False)
+
+    def show_grid(pg):
+        for i in range(25):
+            cell = el(selectors={".se-table-layer td"})
+            cell["on_click"] = (lambda p, i=i: insert_grid(p, i))
+            pg.elements.append(cell)
+
+    def insert_grid(pg, idx):
+        state["rows"], state["cols"] = idx // 5 + 1, idx % 5 + 1
+        for _ in range(state["rows"] * state["cols"]):
+            c = el(selectors={".se-table td"})
+            c["on_click"] = lambda p, c=c: setattr(p, "_active_cell", c)
+            pg.elements.append(c)
+        pg.table_blocks = 1
+        pg._sync_counts()
+
+    page.elements.append(el(selectors={"button[aria-label*='표']"},
+                            on_click=show_grid))
+    return page, state
+
+
+page, state = grid_table_page()
 naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
-check("표 8×3: 붙여넣기 무반응이면 경계 + 폴백",
-      state == {"rows": 8, "cols": 3} and page.mouse_clicks)
+check("표 8×3: 격자 선택(5×3) 후 경계 +로 행 확장+셀 입력",
+      state == {"rows": 8, "cols": 3}
+      and all(f"r{r}c{c}" in page.typed_text
+              for r in range(8) for c in range(3)))
+
+# 행/열 입력칸: 표 버튼 -> 입력칸에 크기 지정+확인
+def rows_cols_table_page():
+    page, state = table_page(with_add_row=False, with_table_button=False)
+
+    def show_inputs(pg):
+        pg.elements.append(el(selectors={"input[placeholder*='행']"}))
+        pg.elements.append(el(selectors={"input[placeholder*='열']"}))
+        pg.elements.append(el("확인", on_click=insert_sized))
+
+    def insert_sized(pg):
+        filled = dict(pg.filled)
+        state["rows"] = int(filled["input[placeholder*='행']"])
+        state["cols"] = int(filled["input[placeholder*='열']"])
+        for _ in range(state["rows"] * state["cols"]):
+            c = el(selectors={".se-table td"})
+            c["on_click"] = lambda p, c=c: setattr(p, "_active_cell", c)
+            pg.elements.append(c)
+        pg.table_blocks = 1
+        pg._sync_counts()
+
+    page.elements.append(el(selectors={"button[aria-label*='표']"},
+                            on_click=show_inputs))
+    return page, state
+
+
+page, state = rows_cols_table_page()
+naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
+check("표 8×3: 행/열 입력칸으로 크기 지정+셀 입력",
+      state == {"rows": 8, "cols": 3}
+      and all(f"r{r}c{c}" in page.typed_text
+              for r in range(8) for c in range(3)))
 
 check("표 버튼 셀렉터: 의미 기반(data-name)이 클래스보다 앞",
       naver_editor.SELECTORS["table_button"][0] == "button[data-name='table']")
@@ -631,11 +671,10 @@ check("HTML: script 이스케이프", "<script>" not in html_out)
 check("HTML: 표+셀 이스케이프", "<table " in html_out and "a&lt;b" in html_out and "data-ke-align" in html_out)
 check("HTML: 굵게 변환", "<strong>굵게</strong>" in html_out)
 
-# v1.9.0: 네이버 경계 + 버튼 1순위, 티스토리 격자 선택 1순위
-paste_html = naver_editor._table_html(rows8x3)
-check("네이버 표 HTML: 엑셀식 StartFragment+colgroup+tbody",
-      "StartFragment" in paste_html and "<colgroup>" in paste_html
-      and "<tbody>" in paste_html and paste_html.count("<tr>") == 8)
+# v2.0.8: 네이버 표 붙여넣기 경로 제거 확인
+check("네이버 표: 붙여넣기 함수 없음 (표 버튼+셀 입력만)",
+      not hasattr(naver_editor, "_try_paste_table")
+      and not hasattr(naver_editor, "_table_html"))
 check("티스토리 셀렉터: 실측 제목/태그/카테고리/첨부",
       tistory_editor.SELECTORS["title"][0] == "#post-title-inp"
       and tistory_editor.SELECTORS["tag_input"][0] == "#tagText"
