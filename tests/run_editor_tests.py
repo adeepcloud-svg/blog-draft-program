@@ -641,6 +641,54 @@ except DraftAbort as e:
     check("붙여넣기 무반응+표 버튼 없으면 중단",
           "표 삽입 버튼" in str(e) and "r0c0" not in page.typed_text)
 
+# v2.0.12 근본 대응 (2026-12-19 원더코드 반복 실패):
+# ① 붙여넣기 전 실제 키 입력(Ctrl+End+Enter)으로 빈 문단 커서 생성
+# ② 합성 paste 이벤트는 내부 contentEditable iframe까지 찾아 전달
+# ③ 붙여넣기·표 버튼 모두 실패하면 표 이미지 최후 폴백으로 완료
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste="ok", with_table_button=False)
+naver_editor._input_table(page, Block(kind="table", rows=rows7x2),
+                          log_tmp())
+check("표 붙여넣기 전 실제 키 입력으로 빈 문단 커서 준비",
+      page.keys.index("Control+End") < page.keys.index("Control+v")
+      and "Enter" in page.keys[:page.keys.index("Control+v")])
+import inspect as _inspect  # noqa: E402
+check("합성 paste 이벤트: 내부 contentEditable iframe 탐색 포함",
+      "isContentEditable" in _inspect.getsource(
+          naver_editor._paste_via_event_reason))
+
+# 표 이미지 최후 폴백: 붙여넣기 무반응 + 표 버튼 없음 + pkg_root 있음
+page, state = table_page(with_add_row=False, paste=None,
+                         with_table_button=False)
+page.elements.append(el(selectors={"input[type='file']"}))
+page.elements.append(el(selectors={".se-image"},
+                        count_source="images", _count=0))
+_pkg_root = Path(tempfile.mkdtemp())
+log_img = log_tmp()
+_result = naver_editor._input_table(
+    page, Block(kind="table",
+                rows=[["구분", "조건"], ["소액 경매", "1,780만 원부터"]]),
+    log_img, pkg_root=_pkg_root)
+check("표 붙여넣기·버튼 모두 실패 시 표 이미지 폴백으로 완료",
+      _result == "table_image"
+      and (_pkg_root / "table_image_1.png").is_file()
+      and page.uploaded
+      and page.uploaded[-1].endswith("table_image_1.png")
+      and any("이미지로 넣었습니다" in w
+              for w in log_img.data["warnings"])
+      and any("이미지로 들어갔습니다" in c
+              for c in log_img.data["checklist"]))
+
+# 표 이미지 렌더러 단독: 긴 셀 줄바꿈, 머리 행, 파일 생성
+from draft_program.table_image import render_table_image  # noqa: E402
+_img_out = render_table_image(
+    [["항목", "설명"], ["긴 셀", "아주 긴 설명 " * 12], ["짧은 셀", "값"]],
+    _pkg_root / "render_check.png")
+from PIL import Image as _PILImage  # noqa: E402
+with _PILImage.open(_img_out) as _im:
+    check("표 이미지 렌더러: 1200px 너비 PNG 생성",
+          _im.size[0] == 1200 and _im.size[1] > 100)
+
 # 격자 선택 레이어: 표 버튼 -> 5x5 격자에서 크기 클릭 (8행은 격자
 # 최대 5행으로 넣고 경계 +로 늘림)
 def grid_table_page():

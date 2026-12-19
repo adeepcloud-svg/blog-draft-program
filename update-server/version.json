@@ -1,6 +1,6 @@
 {
-  "version": "2.0.11",
-  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.11/blog-draft-program.exe",
+  "version": "2.0.12",
+  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.12/blog-draft-program.exe",
   "sha256": "",
-  "notes": "대표 이미지가 클립 커버(세로형)로 올라가던 문제 수정: 클립 이미지를 썸네일/본문 후보에서 제외하고 가로형 블로그 썸네일만 선택, 이미 가져온 패키지도 검증 때 가로형으로 교체. 표 붙여넣기 실패 사유를 로그에 남기고 클립보드 재시도+합성 paste 이벤트까지 시도한 뒤에만 크기 조정 폴백 (원더코드 4x4 표 3열->4열 중단 사고)"
+  "notes": "네이버 표 입력 근본 대응: 붙여넣기 전 실제 키 입력(Ctrl+End+Enter)으로 빈 문단 커서를 만들어 에디터 내부 모델과 맞춤(JS 선택 조작이 커서 어긋남을 만들던 추정 원인 제거), 합성 paste 이벤트를 내부 contentEditable iframe까지 전달, 표 변환 최대 10초 대기, 텍스트 오염 복구는 본문 전체 일치가 아니라 넣은 셀 텍스트 소멸로 판단. 붙여넣기·표 버튼 모두 실패하면 표를 이미지로 렌더링해 첨부하는 최후 폴백으로 임시저장 완료(경고+발행 전 체크리스트, 깨진 표를 못 지우면 중단)"
 }

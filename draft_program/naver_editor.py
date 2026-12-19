@@ -8,13 +8,28 @@
 HTML 단독이었다. 표 버튼은 기본 3x3만 넣고 행 늘리기(3->7행)와
 열 줄이기(3->2열)가 실화면에서 모두 실패했으므로(같은 날 부의
 캔버스·원더코드), 크기 조정은 붙여넣기가 아무것도 만들지 못했을
-때의 폴백으로만 쓴다. 붙여넣기가 실패하면 사유를 로그에 남기고
-클립보드 재시도 -> 합성 paste 이벤트까지 시도한 뒤에야 폴백한다
-(원더코드 4x4 표가 사유 없이 크기 조정으로 넘어가 3열->4열에서
-중단된 2026-12-19 사고). 붙여넣기가 텍스트로 박히면 실행취소로
-본문이 원래대로 돌아온 것을 확인한 뒤에만 폴백하고, 못 되돌리면
-저장하지 않고 중단한다. 셀 수·내용이 원고와 어긋나면 중단한다.
-후보가 안 맞으면 엉뚱하게 입력하지 않고 DraftAbort로 중단한다.
+때의 폴백으로만 쓴다.
+
+같은 날 부의 캔버스(표 3개)는 붙여넣기가 전부 성공했는데
+원더코드(표 6개)는 일부 표에서 텍스트로 박히거나 무반응이었다.
+같은 코드·같은 방식이라 차이는 표 자체보다 에디터 상태로 본다:
+JS로 DOM 선택만 옮기면 스마트에디터 내부 문서 모델의 커서와
+어긋나, 커서가 빈 문단이 아닌 기존 문단/컴포넌트 안에 있다고
+판단되면 표 변환을 거부하고 텍스트만 넣는 것으로 추정한다.
+그래서 붙여넣기 전에는 JS 선택 조작 대신 실제 키 입력
+(Ctrl+End -> Enter)으로 빈 문단을 만들어 내부 모델과 커서를
+맞추고, 합성 paste 이벤트는 내부 contentEditable iframe까지
+찾아 그쪽에 전달한다. 표 변환은 비동기일 수 있어 최대 10초
+기다리고, 텍스트로 박히면 본문 전체 일치 대신 '넣은 셀 텍스트가
+사라졌는지'로 실행취소 성공을 판단한다(전체 일치는 자동저장
+표시 등 무관한 변화에도 실패해 전체를 중단시켰다).
+
+그래도 붙여넣기와 표 버튼이 모두 실패하면 표를 이미지로
+렌더링해 첨부하는 최후 폴백으로 임시저장을 끝낸다(표 텍스트가
+검색·AI 인용에 안 읽히는 단점이 있어 경고+체크리스트를 남긴다).
+깨진 표가 화면에 남아 있으면 지우기를 시도하고, 못 지우면
+이미지 폴백을 쓰지 않고 중단한다. 셀 수·내용이 원고와 어긋난
+표는 저장하지 않는다.
 
 카테고리·주제·태그는 에디터 본화면에 없고 발행 설정 패널 안에 있다
 (2026-12-17 실화면 확인). 상단 발행 버튼(button[class*='publish_btn'])은
@@ -340,7 +355,10 @@ def save_naver_draft(page, pkg: Package, log: RunLog) -> dict:
 
     _focus_body_end(page)
     for block in blocks:
-        _input_block(page, pkg, block, log)
+        # 표가 이미지 폴백으로 들어가면 장수 검증 기준도 함께 옮긴다
+        if _input_block(page, pkg, block, log) == "table_image":
+            image_total += 1
+            table_count -= 1
 
     _input_related(page, related, log)
 
@@ -633,8 +651,11 @@ def _attach_image(page, path: Path, label: str) -> None:
     pace()
 
 
-def _input_block(page, pkg: Package, block: Block, log: RunLog) -> None:
+def _input_block(page, pkg: Package, block: Block,
+                 log: RunLog) -> str | None:
+    """블록 1개 입력. 표가 이미지 폴백으로 들어가면 "table_image"."""
     kind = block.kind
+    result = None
     if kind in ("subtitle", "paragraph"):
         _type_block(page, block.text)
     elif kind == "heading":
@@ -673,10 +694,13 @@ def _input_block(page, pkg: Package, block: Block, log: RunLog) -> None:
     elif kind == "shopping_link":
         _input_shopping_link(page, block, log)
     elif kind == "table":
-        _input_table(page, block, log, getattr(pkg,'preset',None) or None)
+        result = _input_table(page, block, log,
+                              getattr(pkg, 'preset', None) or None,
+                              pkg_root=pkg.root)
     else:
         raise DraftAbort(f"알 수 없는 블록 종류: {kind!r} — 중단합니다")
     log.step(kind)
+    return result
 
 
 def _input_bullets(page, block: Block, log: RunLog) -> None:
@@ -1379,26 +1403,48 @@ def _paste_via_event(page, html_text: str,
 def _paste_via_event_reason(page, html_text: str,
                             plain_text: str | None = None
                             ) -> tuple[bool, str]:
-    """합성 paste 이벤트로 HTML+평문 전달 (클립보드 권한이 안 될 때)."""
+    """합성 paste 이벤트로 HTML+평문 전달 (클립보드 권한이 안 될 때).
+
+    실제 편집 영역이 내부 contentEditable iframe인 화면이 있어
+    (공개 실측 cutroom-notes), iframe을 먼저 찾아 그 창의
+    DataTransfer/ClipboardEvent로 그 body에 전달한다. 예전 코드는
+    바깥 문서의 activeElement/.se-main-container에만 쏴서 편집
+    영역에 닿지 않을 수 있었다. iframe이 없으면 마지막 텍스트
+    문단 -> activeElement -> 본문 컨테이너 순으로 쏜다.
+    """
     if plain_text is None:
         plain_text = re.sub(r"<[^>]+>", "\n", html_text)
     try:
         ok = page.evaluate(
-            "(arg) => { const dt = new DataTransfer();"
-            " dt.setData('text/html', arg.html);"
-            " dt.setData('text/plain', arg.plain);"
-            " const target = document.activeElement ||"
+            "(arg) => {"
+            " const fire = (win, target) => {"
+            "  const dt = new win.DataTransfer();"
+            "  dt.setData('text/html', arg.html);"
+            "  dt.setData('text/plain', arg.plain);"
+            "  target.dispatchEvent(new win.ClipboardEvent('paste',"
+            "   {clipboardData: dt, bubbles: true, cancelable: true}));"
+            " };"
+            " const frames = Array.from(document.querySelectorAll('iframe'));"
+            " for (const fr of frames) {"
+            "  try { const doc = fr.contentDocument;"
+            "   if (doc && doc.body && doc.body.isContentEditable) {"
+            "    fire(doc.defaultView, doc.body); return 'iframe'; }"
+            "  } catch (e) {}"
+            " }"
+            " const paras = Array.from(document.querySelectorAll("
+            "  '.se-main-container .se-text-paragraph'))"
+            "  .filter(e => !e.closest('.se-table'));"
+            " const target = paras[paras.length - 1] ||"
+            "  document.activeElement ||"
             "  document.querySelector('.se-main-container');"
             " if (!target) return false;"
-            " const ev = new ClipboardEvent('paste',"
-            "  {clipboardData: dt, bubbles: true, cancelable: true});"
-            " target.dispatchEvent(ev); return true; }",
+            " fire(window, target); return 'paragraph'; }",
             {"html": html_text, "plain": plain_text})
     except Exception as e:
         return False, f"합성 paste 이벤트 평가 실패: {e}"
     pace()
-    if ok is True:
-        return True, "합성 paste 이벤트"
+    if ok:
+        return True, f"합성 paste 이벤트({ok})"
     return False, "합성 paste 이벤트 대상 없음/거부"
 
 
@@ -1461,6 +1507,22 @@ def _norm_body(text: str) -> str:
     return " ".join(text.replace("\xa0", " ").split())
 
 
+def _prepare_table_caret(page) -> None:
+    """실제 키 입력으로 문서 끝 빈 문단에 커서를 만든다.
+
+    JS로 DOM 선택만 옮기면 스마트에디터 내부 문서 모델의 커서와
+    어긋날 수 있고, 커서가 기존 문단/컴포넌트 안에 있다고 판단되면
+    표 붙여넣기가 표 변환 없이 텍스트로만 들어간다(2026-12-19
+    원더코드 간헐 실패 추정 원인 — 부의 캔버스는 같은 방식으로
+    성공해 상태 의존적이었다). Ctrl+End -> Enter는 실제 입력
+    이벤트라 내부 모델이 빈 문단과 커서를 함께 만든다.
+    """
+    page.keyboard.press("Control+End")
+    pace(0.3)
+    page.keyboard.press("Enter")
+    pace(0.5)
+
+
 def _attempt_paste_table(page, rows: list[list[str]], before: int,
                          before_cells: int, log: RunLog,
                          method: str) -> tuple[str, str]:
@@ -1474,8 +1536,8 @@ def _attempt_paste_table(page, rows: list[list[str]], before: int,
     """
     n_rows, n_cols = len(rows), len(rows[0])
     flat = [c for row in rows for c in row]
+    _prepare_table_caret(page)
     before_body = _norm_body(body_text(page))
-    _focus_body_caret_end(page)
     plain_text = "\n".join("\t".join(row) for row in rows)
     if method == "event":
         dispatched, reason = _paste_via_event_reason(
@@ -1485,7 +1547,10 @@ def _attempt_paste_table(page, rows: list[list[str]], before: int,
             page, _table_html(rows), plain_text)
     if not dispatched:
         return "dispatch_failed", reason
-    for _ in range(20):
+    # 표 변환은 비동기일 수 있다. 너무 일찍 본문 변화만 보고
+    # 텍스트 오염으로 판단해 실행취소하면 변환 중인 표까지
+    # 되돌리거나 복구 판정이 꼬인다. 최대 10초 기다린다.
+    for _ in range(40):
         if count_of(page, SELECTORS["table_block"]) > before:
             break
         page.wait_for_timeout(250)
@@ -1533,23 +1598,39 @@ def _attempt_paste_table(page, rows: list[list[str]], before: int,
             f"({before}개 -> {tables_now}개 — 저장하지 않음)")
     if _norm_body(body_text(page)) == before_body:
         return "no_reaction", f"{reason}로 전달됐지만 표가 생기지 않음"
-    # 텍스트로 박힘: 실행취소로 원래 본문으로 돌아오는지 확인한다.
-    for _ in range(3):
+    # 텍스트로 박힘: 실행취소로 넣은 셀 텍스트가 사라지는지 본다.
+    # 본문 전체가 붙여넣기 전과 똑같아졌는지는 자동저장 표시 같은
+    # 무관한 변화에도 실패해, 실제로는 되돌아왔는데도 전체를
+    # 중단시키는 원인이 됐다(2026-12-19 원더코드). 반대로 셀
+    # 텍스트가 남아 있는 동안만 실행취소를 눌러, 이전 정상 입력까지
+    # 되돌리는 과잉 실행취소는 막는다.
+    distinctive = [c for c in dict.fromkeys(flat) if len(c.strip()) >= 2]
+    before_counts = {c: before_body.count(c) for c in distinctive}
+
+    def contaminated_left() -> bool:
+        now = _norm_body(body_text(page))
+        return any(now.count(c) > before_counts[c] for c in distinctive)
+
+    for _ in range(6):
+        if not contaminated_left():
+            return "contaminated", "표가 아닌 텍스트로 들어가 실행취소로 복구"
         page.keyboard.press("Control+z")
         pace(0.6)
-        if _norm_body(body_text(page)) == before_body:
-            _focus_body_caret_end(page)
-            return "contaminated", "표가 아닌 텍스트로 들어가 실행취소로 복구"
+        if count_of(page, SELECTORS["table_block"]) > before:
+            break  # 늦게 표로 변환됨 — 아래에서 다시 판단하지 않고 중단
+    if not contaminated_left() and \
+            count_of(page, SELECTORS["table_block"]) == before:
+        return "contaminated", "표가 아닌 텍스트로 들어가 실행취소로 복구"
     undo = first_visible(page, SELECTORS["undo_button"])
-    if undo is not None:
+    if undo is not None and contaminated_left():
         try:
             undo.click()
             pace(0.6)
         except Exception:
             pass
-        if _norm_body(body_text(page)) == before_body:
-            _focus_body_caret_end(page)
-            return "contaminated", "표가 아닌 텍스트로 들어가 실행취소 버튼으로 복구"
+        if not contaminated_left():
+            return "contaminated", \
+                "표가 아닌 텍스트로 들어가 실행취소 버튼으로 복구"
     raise DraftAbort(
         "표 붙여넣기가 표가 아닌 텍스트로 들어갔고 실행취소로도 "
         "되돌리지 못해 중단합니다 — 깨진 상태로 저장하지 않습니다. "
@@ -1571,10 +1652,14 @@ def _try_paste_table(page, rows: list[list[str]], before: int,
     """
     n_rows, n_cols = len(rows), len(rows[0])
     reasons: list[str] = []
-    # clipboard -> clipboard(재시도) -> event 순서. dispatch_failed와
-    # no_reaction은 본문이 그대로라 재시도해도 중복이 생기지 않는다.
+    # clipboard -> event -> clipboard 순서. 클립보드(CF_HTML)는
+    # 부의 캔버스에서 실증됐고, 합성 이벤트는 내부 iframe까지
+    # 전달하도록 고쳐 클립보드 포커스/점유 문제를 우회한다.
+    # dispatch_failed와 no_reaction은 본문이 그대로라 재시도해도
+    # 중복이 생기지 않는다. 매 시도마다 실제 키 입력으로 빈 문단
+    # 커서를 다시 만든다(_prepare_table_caret).
     for attempt, method in enumerate(
-            ("clipboard", "clipboard", "event"), start=1):
+            ("clipboard", "event", "clipboard"), start=1):
         outcome, reason = _attempt_paste_table(
             page, rows, before, before_cells, log, method)
         if outcome == "ok":
@@ -1595,33 +1680,83 @@ def _try_paste_table(page, rows: list[list[str]], before: int,
              "— 표 버튼+크기 조정 폴백으로 진행합니다")
     return False, summary
 
-def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
-    """표 1개를 에디터에 넣는다.
+def _delete_broken_table(page, before: int) -> bool:
+    """폴백 실패로 남은 깨진 표를 지운다. 표 개수가 원래대로면 True.
 
-    1순위: 정확한 크기 HTML 표 붙여넣기 (html+plain 둘 다).
-    붙여넣기가 무반응이거나 텍스트 오염을 되돌린 경우에만 폴백:
-    표 버튼 -> 행/열 입력칸·격자·기본 3x3 크기 조정 -> 셀 타이핑.
-    (2026-12-19 실사용: 기본 3x3에서 행 늘리기 3->7행과 열 줄이기
-    3->2열이 모두 실패했고, HTML 단독 붙여넣기는 텍스트로 박혔다.)
-    크기를 못 맞추거나 내용이 어긋나면 저장하지 않고 중단한다.
+    DOM을 직접 지우면 내부 모델과 어긋나므로, 표를 클릭해 선택한
+    뒤 실제 Delete/Backspace 키로 지운다. 못 지우면 False —
+    그 경우 이미지 폴백을 쓰지 않고 중단해야 깨진 표가 저장되지
+    않는다.
+    """
+    if count_of(page, SELECTORS["table_block"]) == before:
+        return True
+    for key in ("Delete", "Backspace"):
+        try:
+            loc = page.locator(SELECTORS["table_block"][0])
+            if loc.count() > before:
+                loc.nth(before).click()
+                pace(0.4)
+            page.keyboard.press(key)
+            pace(0.6)
+        except Exception:
+            pass
+        if count_of(page, SELECTORS["table_block"]) == before:
+            return True
+    return count_of(page, SELECTORS["table_block"]) == before
+
+
+def _input_table(page, block: Block, log: RunLog, preset=None,
+                 pkg_root: Path | None = None) -> str:
+    """표 1개를 에디터에 넣는다. "table" 또는 "table_image" 반환.
+
+    1순위: 정확한 크기 HTML 표 붙여넣기 (html+plain 둘 다,
+    실제 키 입력으로 만든 빈 문단 커서에서).
+    2순위: 표 버튼 -> 행/열 입력칸·격자·기본 3x3 크기 조정 ->
+    셀 타이핑.
+    최후: 표를 이미지로 렌더링해 첨부 (pkg_root가 있을 때만).
+    표 텍스트가 검색·AI 인용에 안 읽히는 단점이 있어 경고와
+    발행 전 체크리스트를 남긴다. 깨진 표가 남아 못 지우면
+    이미지 폴백 없이 중단한다.
     """
     rows = [[plain(c) for c in row] for row in block.rows]
     n_rows, n_cols = len(rows), len(rows[0])
-    needed = n_rows * n_cols
     before = count_of(page, SELECTORS["table_block"])
     _, before_cells = _cell_locator(page)
 
     pasted, paste_reason = _try_paste_table(
         page, rows, before, before_cells, log)
     if pasted:
-        return
+        return "table"
     try:
         _input_table_fallback(page, rows, before, before_cells, log)
+        return "table"
     except DraftAbort as e:
-        # 크기 조정 폴백이 실패하면 붙여넣기가 왜 안 됐는지도
-        # 중단 사유에 함께 남긴다 (로그 파일만 봐도 원인 파악 가능).
+        fallback_reason = str(e)
+    # 최후 폴백: 표 이미지 첨부. 깨진 표가 남아 있으면 먼저 지우고,
+    # 못 지우면 깨진 표+이미지를 함께 저장하지 않도록 중단한다.
+    if pkg_root is None or not _delete_broken_table(page, before):
         raise DraftAbort(
-            f"{e} (붙여넣기 실패 사유: {paste_reason})") from e
+            f"{fallback_reason} (붙여넣기 실패 사유: {paste_reason})")
+    from .table_image import render_table_image
+    img_path = Path(pkg_root) / f"table_image_{before + 1}.png"
+    try:
+        render_table_image(rows, img_path)
+    except Exception as e:
+        raise DraftAbort(
+            f"{fallback_reason} (붙여넣기 실패 사유: {paste_reason}; "
+            f"표 이미지 생성도 실패: {e})") from e
+    _prepare_table_caret(page)
+    _attach_image(page, img_path, f"표 이미지({n_rows}행x{n_cols}열)")
+    _move_to_end(page)
+    log.warn(
+        f"표 {n_rows}행x{n_cols}열은 붙여넣기·표 버튼이 모두 실패해 "
+        "이미지로 넣었습니다 — 표 안 텍스트가 검색·AI 인용에 "
+        "안 읽히니 발행 전 표를 직접 다시 만들지 확인하세요. "
+        f"(붙여넣기: {paste_reason} / 표 버튼: {fallback_reason})")
+    log.checklist(
+        f"표 {n_rows}행x{n_cols}열이 이미지로 들어갔습니다 — 발행 전 "
+        "표로 다시 만들거나 이미지 가독성을 확인하세요")
+    return "table_image"
 
 
 def _input_table_fallback(page, rows: list[list[str]], before: int,
@@ -1629,7 +1764,7 @@ def _input_table_fallback(page, rows: list[list[str]], before: int,
     """표 버튼 폴백: 행/열 입력칸·격자·기본 3x3 크기 조정 -> 셀 타이핑."""
     n_rows, n_cols = len(rows), len(rows[0])
     needed = n_rows * n_cols
-    _focus_body_caret_end(page)
+    _prepare_table_caret(page)
     if not _click_tool(page, "table_button"):
         raise DraftAbort(
             "표 삽입 버튼을 찾지 못해 중단합니다 "
