@@ -10,6 +10,21 @@ HTML 단독이었다. 표 버튼은 기본 3x3만 넣고 행 늘리기(3->7행)�
 캔버스·원더코드), 크기 조정은 붙여넣기가 아무것도 만들지 못했을
 때의 폴백으로만 쓴다.
 
+2026-12-19 재실행에서 원더코드 마지막 표(4x4)는 1차 클립보드
+붙여넣기가 텍스트로 박혀 실행취소로 복구됐는데, 그 경우 재시도를
+끊고 표 버튼 크기 조정으로 넘어가 3열->4열에서 중단됐다. 합성
+paste 이벤트 경로는 시도조차 되지 않은 것이다. 공개 레퍼런스
+Johnhyeon/naver-blog-mcp는 2026-10-13 실측(화면 잠금 시 OS
+클립보드 붙여넣기는 표가 글자로 감, paste 이벤트는 표 0->1 확인)
+이후 이벤트를 1순위로, OS 클립보드를 2순위로 쓴다. 이벤트는
+activeElement의 iframe 사슬을 따라가 커서가 있는 문서의
+activeElement에 composed:true로 쏘고 defaultPrevented로 수신
+여부를 확인한다. 커서는 Ctrl+End로 끌고 가지 않고 타이핑 흐름의
+자리를 유지하며, 이미지 등으로 포커스가 빠졌을 때만 문서 끝 빈
+본문 컴포넌트를 클릭한다(_focus_tail). 표 HTML은 셀 안에 <p>를
+넣지 않고 머리 행 td+b(LeeYudok/agents-scaffold dok3-naver-blog
+2026-11-18 표 7개 실측), 평문은 태그를 벗긴 텍스트다.
+
 같은 날 부의 캔버스(표 3개)는 붙여넣기가 전부 성공했는데
 원더코드(표 6개)는 일부 표에서 텍스트로 박히거나 무반응이었다.
 같은 코드·같은 방식이라 차이는 표 자체보다 에디터 상태로 본다:
@@ -1250,7 +1265,13 @@ def _focus_body_caret_end(page) -> None:
 
 
 def _table_html(rows: list[list[str]]) -> str:
-    """붙여넣기용 단순 표 HTML. 머리 행은 td+b (실측 방식)."""
+    """붙여넣기용 단순 표 HTML. 머리 행은 td+b, 셀 안에 <p> 없음.
+
+    LeeYudok/agents-scaffold dok3-naver-blog 실측(2026-11-18,
+    표 7개): `<table><tbody><tr><td>` 붙여넣기가 se-table이 되고
+    머리 행은 `<td><b>`로 굵게 넣는다. Johnhyeon/naver-blog-mcp도
+    셀 안에 문단을 넣지 않는다(thead/th 또는 td 직접 텍스트).
+    """
     out = ["<table><tbody>"]
     for r, row in enumerate(rows):
         out.append("<tr>")
@@ -1258,7 +1279,7 @@ def _table_html(rows: list[list[str]]) -> str:
             text = _html.escape(cell).replace("\n", "<br>")
             if r == 0 and text:
                 text = f"<b>{text}</b>"
-            out.append(f"<td><p>{text or '<br>'}</p></td>")
+            out.append(f"<td>{text}</td>")
         out.append("</tr>")
     out.append("</tbody></table>")
     return "".join(out)
@@ -1359,6 +1380,10 @@ def _paste_via_clipboard_reason(page, html_text: str,
         plain_text = re.sub(r"<[^>]+>", "\n", html_text)
         plain_text = "\n".join(
             line.strip() for line in plain_text.splitlines() if line.strip())
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
     if _set_windows_html_clipboard(html_text, plain_text):
         page.keyboard.press("Control+v")
         pace()
@@ -1403,49 +1428,43 @@ def _paste_via_event(page, html_text: str,
 def _paste_via_event_reason(page, html_text: str,
                             plain_text: str | None = None
                             ) -> tuple[bool, str]:
-    """합성 paste 이벤트로 HTML+평문 전달 (클립보드 권한이 안 될 때).
+    """합성 paste 이벤트로 HTML+평문 전달 (표 붙여넣기 1순위).
 
-    실제 편집 영역이 내부 contentEditable iframe인 화면이 있어
-    (공개 실측 cutroom-notes), iframe을 먼저 찾아 그 창의
-    DataTransfer/ClipboardEvent로 그 body에 전달한다. 예전 코드는
-    바깥 문서의 activeElement/.se-main-container에만 쏴서 편집
-    영역에 닿지 않을 수 있었다. iframe이 없으면 마지막 텍스트
-    문단 -> activeElement -> 본문 컨테이너 순으로 쏜다.
+    Johnhyeon/naver-blog-mcp paste_html_event 실측 구현 그대로:
+    activeElement가 iframe이면 커서가 있는 문서까지 내려가 그
+    문서의 activeElement에 DataTransfer를 실어 쏘고(composed:true),
+    에디터가 받았는지를 defaultPrevented로 확인한다. OS 클립보드를
+    거치지 않아 화면 잠금·창 포커스·클립보드 점유와 무관하다
+    (2026-10-13 실측: 잠긴 화면에서 OS 클립보드 붙여넣기는 표가
+    글자로 갔고, 이벤트 방식은 표 0->1 확인).
+    예전 코드는 아무 contentEditable iframe의 body나 마지막 문단에
+    쏴서 커서 자리와 어긋날 수 있었고 수신 여부도 확인하지 않았다.
     """
     if plain_text is None:
-        plain_text = re.sub(r"<[^>]+>", "\n", html_text)
+        plain_text = re.sub(r"<[^>]+>", "", html_text)
     try:
-        ok = page.evaluate(
-            "(arg) => {"
-            " const fire = (win, target) => {"
-            "  const dt = new win.DataTransfer();"
-            "  dt.setData('text/html', arg.html);"
-            "  dt.setData('text/plain', arg.plain);"
-            "  target.dispatchEvent(new win.ClipboardEvent('paste',"
-            "   {clipboardData: dt, bubbles: true, cancelable: true}));"
-            " };"
-            " const frames = Array.from(document.querySelectorAll('iframe'));"
-            " for (const fr of frames) {"
-            "  try { const doc = fr.contentDocument;"
-            "   if (doc && doc.body && doc.body.isContentEditable) {"
-            "    fire(doc.defaultView, doc.body); return 'iframe'; }"
-            "  } catch (e) {}"
-            " }"
-            " const paras = Array.from(document.querySelectorAll("
-            "  '.se-main-container .se-text-paragraph'))"
-            "  .filter(e => !e.closest('.se-table'));"
-            " const target = paras[paras.length - 1] ||"
-            "  document.activeElement ||"
-            "  document.querySelector('.se-main-container');"
-            " if (!target) return false;"
-            " fire(window, target); return 'paragraph'; }",
-            {"html": html_text, "plain": plain_text})
+        handled = page.evaluate(
+            "([html, text]) => {"
+            " let doc = document, t = doc.activeElement;"
+            " while (t && t.tagName === 'IFRAME' && t.contentDocument)"
+            "  { doc = t.contentDocument; t = doc.activeElement; }"
+            " t = t || doc.body;"
+            " const dt = new DataTransfer();"
+            " dt.setData('text/html', html);"
+            " dt.setData('text/plain', text);"
+            " const ev = new ClipboardEvent('paste',"
+            "  {clipboardData: dt, bubbles: true, cancelable: true,"
+            "   composed: true});"
+            " t.dispatchEvent(ev);"
+            " return ev.defaultPrevented; }",
+            [html_text, plain_text])
     except Exception as e:
         return False, f"합성 paste 이벤트 평가 실패: {e}"
     pace()
-    if ok:
-        return True, f"합성 paste 이벤트({ok})"
-    return False, "합성 paste 이벤트 대상 없음/거부"
+    if handled is True:
+        return True, "합성 paste 이벤트(에디터 수신 확인)"
+    return False, ("합성 paste 이벤트를 에디터가 받지 않음"
+                   "(defaultPrevented=false — 커서가 본문에 없을 수 있음)")
 
 
 def _last_table_texts(page, count: int | None = None) -> list[str] | None:
@@ -1507,16 +1526,64 @@ def _norm_body(text: str) -> str:
     return " ".join(text.replace("\xa0", " ").split())
 
 
-def _prepare_table_caret(page) -> None:
-    """실제 키 입력으로 문서 끝 빈 문단에 커서를 만든다.
+_CARET_STATE_JS = (
+    "() => { const n = window.getSelection().anchorNode;"
+    " const el = n && (n.nodeType === 1 ? n : n.parentElement);"
+    " const p = el && el.closest('.se-text-paragraph');"
+    " if (!p || p.closest('.se-table')) return {in_text: false};"
+    " return {in_text: true,"
+    "  empty: p.innerText.split(String.fromCharCode(8203))"
+    "   .join('').trim() === ''}; }")
 
-    JS로 DOM 선택만 옮기면 스마트에디터 내부 문서 모델의 커서와
-    어긋날 수 있고, 커서가 기존 문단/컴포넌트 안에 있다고 판단되면
-    표 붙여넣기가 표 변환 없이 텍스트로만 들어간다(2026-12-19
-    원더코드 간헐 실패 추정 원인 — 부의 캔버스는 같은 방식으로
-    성공해 상태 의존적이었다). Ctrl+End -> Enter는 실제 입력
-    이벤트라 내부 모델이 빈 문단과 커서를 함께 만든다.
+
+def _caret_state(page) -> dict | None:
+    try:
+        state = page.evaluate(_CARET_STATE_JS)
+    except Exception:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _prepare_table_caret(page) -> None:
+    """표 붙여넣기 커서를 레퍼런스 방식으로 맞춘다.
+
+    Johnhyeon/naver-blog-mcp: 붙여넣기 전에 컴포넌트를 다시
+    클릭하지 않고 타이핑 흐름의 커서를 그대로 쓴다. 이미지/파일
+    등으로 포커스가 캡션에 빠졌을 때만 문서 끝 빈 본문 컴포넌트를
+    클릭해 돌아오고(_focus_tail), 커서 줄이 비어 있지 않을 때만
+    Enter로 새 줄을 만든다(_fresh_line).
+    예전 코드는 매 시도 Ctrl+End+Enter로 커서를 문서 끝으로 끌고
+    갔는데, 이는 레퍼런스에 없는 조작이라 내부 모델 커서와
+    어긋나는 원인이 될 수 있어 제거했다.
     """
+    state = _caret_state(page)
+    if state is not None and state.get("in_text"):
+        if not state.get("empty"):
+            page.keyboard.press("Enter")
+            pace(0.3)
+        return
+    # 포커스가 본문 텍스트 밖에 있음 (이미지 캡션, 표 셀, 툴바 등):
+    # 문서 끝 본문 문단을 클릭해 돌아온다. 그 문단이 차 있으면
+    # 끝으로 가서 새 줄을 만든다.
+    try:
+        loc = page.locator(".se-component.se-text .se-text-paragraph")
+        count = loc.count()
+    except Exception:
+        count = 0
+    if count:
+        try:
+            loc.nth(count - 1).click()
+            pace(0.3)
+        except Exception:
+            pass
+        state = _caret_state(page)
+        if state is not None and state.get("in_text") \
+                and not state.get("empty"):
+            page.keyboard.press("End")
+            page.keyboard.press("Enter")
+            pace(0.3)
+        return
+    # 본문 문단을 못 찾는 화면(가짜 페이지 등)에서만 옛 방식 폴백
     page.keyboard.press("Control+End")
     pace(0.3)
     page.keyboard.press("Enter")
@@ -1538,7 +1605,7 @@ def _attempt_paste_table(page, rows: list[list[str]], before: int,
     flat = [c for row in rows for c in row]
     _prepare_table_caret(page)
     before_body = _norm_body(body_text(page))
-    plain_text = "\n".join("\t".join(row) for row in rows)
+    plain_text = re.sub(r"<[^>]+>", "", _table_html(rows))
     if method == "event":
         dispatched, reason = _paste_via_event_reason(
             page, _table_html(rows), plain_text)
@@ -1642,24 +1709,23 @@ def _try_paste_table(page, rows: list[list[str]], before: int,
                      ) -> tuple[bool, str]:
     """정확한 크기 표 붙여넣기 (1순위). (성공 여부, 실패 사유 요약).
 
-    붙여넣기가 1순위인 것은 v2.0.9부터였지만, 실패 사유를 남기지
-    않고 크기 조정 폴백으로 넘어가서 원더코드 4x4 표가 왜 크기
-    조정(3열->4열, 실화면 실패 이력)으로 갔는지 알 수 없었다
-    (2026-12-19). 이제 실패할 때마다 사유를 로그에 남기고, 표도
-    본문 변화도 없을 때만 안전하게 재시도한다: 클립보드 재시도
-    (포커스 재확보) -> 합성 paste 이벤트. 텍스트 오염을 복구한
-    경우에는 같은 붙여넣기를 반복하지 않고 폴백으로 넘긴다.
+    순서는 합성 paste 이벤트 -> OS 클립보드다
+    (Johnhyeon/naver-blog-mcp 2026-10-13 실측 이후 순서).
+    이벤트는 OS 클립보드·창 포커스·화면 잠금과 무관하고,
+    클립보드는 이벤트를 에디터가 받지 않을 때의 2순위다.
+    어느 쪽이 텍스트로 박혀 실행취소로 복구돼도 다른 쪽은
+    시도한다 — 예전 코드는 클립보드 1차 오염에서 재시도를 끊어
+    이벤트를 시도조차 하지 않고 크기 조정(3열->4열, 실화면 실패
+    이력)으로 넘어가 중단됐다(2026-12-19 원더코드 4x4 표).
     """
     n_rows, n_cols = len(rows), len(rows[0])
     reasons: list[str] = []
-    # clipboard -> event -> clipboard 순서. 클립보드(CF_HTML)는
-    # 부의 캔버스에서 실증됐고, 합성 이벤트는 내부 iframe까지
-    # 전달하도록 고쳐 클립보드 포커스/점유 문제를 우회한다.
+    # event -> clipboard 순서 (레퍼런스 실측 순서).
     # dispatch_failed와 no_reaction은 본문이 그대로라 재시도해도
-    # 중복이 생기지 않는다. 매 시도마다 실제 키 입력으로 빈 문단
-    # 커서를 다시 만든다(_prepare_table_caret).
+    # 중복이 생기지 않고, contaminated는 실행취소 복구 후라
+    # 다른 방식으로 다시 시도해도 중복이 생기지 않는다.
     for attempt, method in enumerate(
-            ("clipboard", "event", "clipboard"), start=1):
+            ("event", "clipboard"), start=1):
         outcome, reason = _attempt_paste_table(
             page, rows, before, before_cells, log, method)
         if outcome == "ok":
@@ -1672,8 +1738,9 @@ def _try_paste_table(page, rows: list[list[str]], before: int,
         reasons.append(f"{attempt}차 {method}: {reason}")
         log.warn(f"표 {n_rows}행x{n_cols}열 붙여넣기 실패 "
                  f"({attempt}차 {method}): {reason}")
-        if outcome == "contaminated":
-            break
+        # contaminated여도 다른 전달 방식은 시도한다. 예전 코드는
+        # 클립보드 오염 복구 후 재시도를 끊어 이벤트 방식을 시도조차
+        # 하지 않고 크기 조정으로 넘어갔다(2026-12-19 원더코드 중단).
         pace(0.5)
     summary = " / ".join(reasons)
     log.warn(f"표 {n_rows}행x{n_cols}열 붙여넣기 최종 실패: {summary} "
@@ -1709,8 +1776,8 @@ def _input_table(page, block: Block, log: RunLog, preset=None,
                  pkg_root: Path | None = None) -> str:
     """표 1개를 에디터에 넣는다. "table" 또는 "table_image" 반환.
 
-    1순위: 정확한 크기 HTML 표 붙여넣기 (html+plain 둘 다,
-    실제 키 입력으로 만든 빈 문단 커서에서).
+    1순위: 정확한 크기 HTML 표 붙여넣기 (합성 paste 이벤트 먼저,
+    OS 클립보드 다음 — 레퍼런스 실측 순서).
     2순위: 표 버튼 -> 행/열 입력칸·격자·기본 3x3 크기 조정 ->
     셀 타이핑.
     최후: 표를 이미지로 렌더링해 첨부 (pkg_root가 있을 때만).

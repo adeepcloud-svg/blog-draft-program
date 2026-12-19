@@ -1,6 +1,6 @@
 {
-  "version": "2.0.12",
-  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.12/blog-draft-program.exe",
+  "version": "2.0.13",
+  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.13/blog-draft-program.exe",
   "sha256": "",
-  "notes": "네이버 표 입력 근본 대응: 붙여넣기 전 실제 키 입력(Ctrl+End+Enter)으로 빈 문단 커서를 만들어 에디터 내부 모델과 맞춤(JS 선택 조작이 커서 어긋남을 만들던 추정 원인 제거), 합성 paste 이벤트를 내부 contentEditable iframe까지 전달, 표 변환 최대 10초 대기, 텍스트 오염 복구는 본문 전체 일치가 아니라 넣은 셀 텍스트 소멸로 판단. 붙여넣기·표 버튼 모두 실패하면 표를 이미지로 렌더링해 첨부하는 최후 폴백으로 임시저장 완료(경고+발행 전 체크리스트, 깨진 표를 못 지우면 중단)"
+  "notes": "네이버 표 붙여넣기를 공개 실측 레퍼런스(Johnhyeon/naver-blog-mcp, LeeYudok/agents-scaffold dok3-naver-blog) 구현에 맞춤: 합성 paste 이벤트를 1순위로(activeElement iframe 사슬을 따라가 커서 문서에 composed:true로 전달, defaultPrevented로 수신 확인), OS 클립보드는 2순위. 클립보드/이벤트 어느 쪽이 텍스트로 박혀 실행취소로 복구돼도 다른 쪽을 시도함(예전에는 클립보드 오염 시 재시도를 끊어 이벤트를 시도조차 하지 않고 표 크기 조정으로 넘어가 중단됨). 커서는 Ctrl+End로 끌고 가지 않고 타이핑 흐름 유지, 포커스가 본문 밖에 있을 때만 문서 끝 본문 문단 클릭. 표 HTML은 셀 안 <p> 없이 머리 행 td+b, 평문은 태그를 벗긴 텍스트."
 }

@@ -397,12 +397,19 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
             pending["chunk"] = chunk
 
         if paste == "retry_ok":
-            # 첫 붙여넣기는 무반응(포커스 상실 등), 재시도에서 성공
+            # 첫 붙여넣기(이벤트)는 무반응, 다음 방식(클립보드)에서 성공
             state["paste_calls"] = state.get("paste_calls", 0) + 1
             if state["paste_calls"] >= 2:
                 make_table()
-        elif paste in ("ok", "event_ok"):
-            make_table()
+        elif paste in ("ok", "event_ok",
+                       "event_ok_clipboard_text",
+                       "event_text_clipboard_ok"):
+            # event_text_clipboard_ok: 이벤트는 오염, 클립보드는 성공
+            if paste == "event_text_clipboard_ok" and \
+                    pending.get("via") == "event":
+                contaminate()
+            else:
+                make_table()
         elif paste == "simple_ok":
             # 스타일 HTML(th/StartFragment)은 거부, 단순 HTML만 표로 변환
             if "<th" in html_text or "StartFragment" in html_text:
@@ -423,13 +430,22 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
             if paste is None or paste == "event_ok":
                 return False  # 클립보드 쓰기 거부 흉내
             pending.update(arg or {})
+            pending["via"] = "clipboard"
             return True
         if "ClipboardEvent" in js:
-            if paste == "event_ok":
-                pending.update(arg or {})
+            # 레퍼런스 방식: [html, text] 리스트 인자, defaultPrevented 반환
+            if paste in ("ok", "event_ok", "retry_ok", "wrong", "text",
+                         "event_ok_clipboard_text",
+                         "event_text_clipboard_ok", "simple_ok"):
+                html_text, plain_text = (arg or ["", ""])[:2]
+                page._event_arg = {"html": html_text, "plain": plain_text}
+                pending.update(page._event_arg)
+                pending["via"] = "event"
                 do_paste()
                 return True
-            return False  # 합성 이벤트는 안 먹는 화면 흉내
+            return False  # 에디터가 이벤트를 받지 않는 화면 흉내
+        if "anchorNode" in js:  # 커서 상태: 빈 본문 문단 안
+            return {"in_text": True, "empty": True}
         if "closest('.se-table')" in js:  # 커서 이동
             return True
         if "rowBounds" in js:  # 표 기하 (행 높이 100, 열 너비 200)
@@ -557,10 +573,11 @@ for _rows, _dims in ((rows7x3, {"rows": 7, "cols": 3}),
                               log_tmp())
     check(f"표 {_dims['rows']}x{_dims['cols']}: 붙여넣기로 정확한 크기 삽입"
           " (크기 조정·표 버튼 불필요)",
-          state == _dims and "Control+v" in page.keys)
-check("붙여넣기 클립보드: html+plain 둘 다, 단순 table/tbody/td",
-      page._clipboard_arg["html"].startswith("<table><tbody><tr><td><p><b>")
-      and page._clipboard_arg["plain"].splitlines()[0] == "r0c0\tr0c1")
+          state == _dims and "Control+v" not in page.keys)
+check("붙여넣기 이벤트 1순위: html+plain 둘 다, 셀 안 <p> 없는 단순 표",
+      page._event_arg["html"].startswith("<table><tbody><tr><td><b>r0c0</b></td>")
+      and "<p>" not in page._event_arg["html"]
+      and page._event_arg["plain"].startswith("r0c0r0c1"))
 
 # 실사용 회귀 (2026-12-19 부의 캔버스 연말정산): 표는 7x3=21칸으로
 # 제대로 들어갔는데 행/열 DOM 조회가 실패해 "삽입된 표 크기를 확인할
@@ -603,7 +620,7 @@ page, state = table_page(with_add_row=False, with_del=False,
 log_retry = log_tmp()
 naver_editor._input_table(page, Block(kind="table", rows=rows4x4),
                           log_retry)
-check("표 4x4: 첫 붙여넣기 무반응이면 재시도해 정확한 크기 삽입",
+check("표 4x4: 이벤트 무반응이면 클립보드로 재시도해 정확한 크기 삽입",
       state == {"rows": 4, "cols": 4, "paste_calls": 2}
       and any("붙여넣기 실패" in w for w in log_retry.data["warnings"])
       and any("성공" in w for w in log_retry.data["warnings"]))
@@ -613,10 +630,34 @@ page, state = table_page(with_add_row=False, with_del=False,
 log_event = log_tmp()
 naver_editor._input_table(page, Block(kind="table", rows=rows4x4),
                           log_event)
-check("표 4x4: 클립보드 쓰기 거부 시 합성 paste 이벤트로 삽입",
+check("표 4x4: 합성 paste 이벤트 1순위로 삽입 (클립보드 안 씀)",
       state == {"rows": 4, "cols": 4}
-      and any("클립보드 쓰기 거부" in w
-              for w in log_event.data["warnings"]))
+      and "Control+v" not in page.keys)
+
+# 실사용 회귀 (2026-12-19 원더코드 4x4, v2.0.12 중단 로그):
+# 클립보드 붙여넣기가 텍스트로 박히면 재시도를 끊고 크기 조정으로
+# 넘어가 중단됐다. 이벤트가 1순위면 클립보드 오염 경로 자체를 안 탄다.
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste="event_ok_clipboard_text",
+                         with_table_button=False)
+naver_editor._input_table(page, Block(kind="table", rows=rows4x4),
+                          log_tmp())
+check("표 4x4: 클립보드가 오염되는 화면에서도 이벤트로 표 삽입",
+      state == {"rows": 4, "cols": 4}
+      and "Control+v" not in page.keys
+      and "Control+z" not in page.keys)
+
+# 이벤트가 오염돼도 복구 후 클립보드 방식을 시도한다 (재시도 중단 금지)
+page, state = table_page(with_add_row=False, with_del=False,
+                         paste="event_text_clipboard_ok",
+                         with_table_button=False)
+log_ev_text = log_tmp()
+naver_editor._input_table(page, Block(kind="table", rows=rows4x4),
+                          log_ev_text)
+check("표 4x4: 이벤트 오염 복구 후 클립보드로 표 삽입 (중복 없음)",
+      state == {"rows": 4, "cols": 4}
+      and "Control+z" in page.keys and "Control+v" in page.keys
+      and page.typed_text.count("r0c0") == 0)
 
 # 붙여넣기도 폴백도 실패하면 중단 사유에 붙여넣기 실패 원인이 남는다
 page, state = table_page(with_add_row=False, with_del=False,
@@ -641,21 +682,23 @@ except DraftAbort as e:
     check("붙여넣기 무반응+표 버튼 없으면 중단",
           "표 삽입 버튼" in str(e) and "r0c0" not in page.typed_text)
 
-# v2.0.12 근본 대응 (2026-12-19 원더코드 반복 실패):
-# ① 붙여넣기 전 실제 키 입력(Ctrl+End+Enter)으로 빈 문단 커서 생성
-# ② 합성 paste 이벤트는 내부 contentEditable iframe까지 찾아 전달
+# v2.0.13 레퍼런스 정렬 (Johnhyeon/naver-blog-mcp 실측 구현):
+# ① paste 이벤트 1순위, activeElement iframe 사슬 + composed +
+#    defaultPrevented 수신 확인
+# ② 커서는 Ctrl+End로 끌고 가지 않고 타이핑 흐름 유지
 # ③ 붙여넣기·표 버튼 모두 실패하면 표 이미지 최후 폴백으로 완료
 page, state = table_page(with_add_row=False, with_del=False,
                          paste="ok", with_table_button=False)
 naver_editor._input_table(page, Block(kind="table", rows=rows7x2),
                           log_tmp())
-check("표 붙여넣기 전 실제 키 입력으로 빈 문단 커서 준비",
-      page.keys.index("Control+End") < page.keys.index("Control+v")
-      and "Enter" in page.keys[:page.keys.index("Control+v")])
+check("표 붙여넣기 전 Ctrl+End로 커서를 끌고 가지 않음 (레퍼런스 방식)",
+      page.keys == ["Control+End", "Enter"])  # 삽입 후 이동만 남음
 import inspect as _inspect  # noqa: E402
-check("합성 paste 이벤트: 내부 contentEditable iframe 탐색 포함",
-      "isContentEditable" in _inspect.getsource(
-          naver_editor._paste_via_event_reason))
+_event_src = _inspect.getsource(naver_editor._paste_via_event_reason)
+check("합성 paste 이벤트: activeElement iframe 사슬+composed+수신 확인",
+      "tagName === 'IFRAME'" in _event_src
+      and "composed: true" in _event_src
+      and "defaultPrevented" in _event_src)
 
 # 표 이미지 최후 폴백: 붙여넣기 무반응 + 표 버튼 없음 + pkg_root 있음
 page, state = table_page(with_add_row=False, paste=None,
@@ -826,7 +869,7 @@ check("HTML: 굵게 변환", "<strong>굵게</strong>" in html_out)
 check("네이버 표: 붙여넣기 함수와 단순 표 HTML 생성",
       hasattr(naver_editor, "_try_paste_table")
       and naver_editor._table_html([["a", "b"]]).startswith(
-          "<table><tbody><tr><td><p><b>a</b></p></td>"))
+          "<table><tbody><tr><td><b>a</b></td>"))
 _cf = naver_editor._cf_html_bytes("<table><tbody></tbody></table>")
 import re as _re2
 _off = {k.decode(): int(v) for k, v in
