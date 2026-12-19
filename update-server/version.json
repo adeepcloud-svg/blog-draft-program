@@ -1,6 +1,6 @@
 {
-  "version": "2.0.8",
-  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.8/blog-draft-program.exe",
+  "version": "2.0.9",
+  "url": "https://github.com/adeepcloud-svg/blog-draft-program/releases/download/v2.0.9/blog-draft-program.exe",
   "sha256": "",
-  "notes": "네이버 표 붙여넣기 제거: 표 버튼→행/열 선택→셀 단위 직접 입력, 셀 수·내용 검증"
+  "notes": "네이버 표 정확한 크기 붙여넣기(html+plain, 윈도우 CF_HTML) 1순위, 크기 조정은 폴백"
 }

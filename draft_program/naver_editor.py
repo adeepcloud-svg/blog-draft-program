@@ -1,12 +1,16 @@
 """네이버 스마트에디터 ONE 새 글 입력 → 임시저장까지만.
 
-표 입력은 붙여넣기를 쓰지 않는다. 실사용(2026-12-19, 원더코드
-표 6개 원고)에서 스마트에디터가 HTML 표 붙여넣기를 거부해 셀
-텍스트가 본문에 그대로 박혔고 Ctrl+Z로도 되돌리지 못해 실행이
-중단됐다. 그래서 표 버튼 클릭 -> 행/열 입력칸 또는 격자 선택
-(없으면 기본 3x3 삽입 후 경계 + 버튼 등으로 크기 조정) ->
-셀 단위 직접 타이핑만 쓴다. 붙여넣기 경로는 표 입력에서 제거했다.
-셀 수·내용이 원고와 어긋나면 저장하지 않고 중단한다.
+표 입력은 정확한 크기의 HTML 표 붙여넣기가 1순위다. 공개 실측
+(LeeYudok/agents-scaffold dok3-naver-blog, 2026-11-18 표 7개)에서
+`<table><tbody><tr><td>` 붙여넣기는 se-table 컴포넌트가 됐고,
+클립보드에는 text/html과 text/plain을 **둘 다** 넣었다. 반대로
+2026-12-19 실사용에서 실패한 붙여넣기는 text/plain(TSV)을 뺀
+HTML 단독이었다. 표 버튼은 기본 3x3만 넣고 행 늘리기(3->7행)와
+열 줄이기(3->2열)가 실화면에서 모두 실패했으므로(같은 날 부의
+캔버스·원더코드), 크기 조정은 붙여넣기가 아무것도 만들지 못했을
+때의 폴백으로만 쓴다. 붙여넣기가 텍스트로 박히면 실행취소로
+본문이 원래대로 돌아온 것을 확인한 뒤에만 폴백하고, 못 되돌리면
+저장하지 않고 중단한다. 셀 수·내용이 원고와 어긋나면 중단한다.
 후보가 안 맞으면 엉뚱하게 입력하지 않고 DraftAbort로 중단한다.
 
 카테고리·주제·태그는 에디터 본화면에 없고 발행 설정 패널 안에 있다
@@ -112,11 +116,19 @@ SELECTORS: dict[str, list[str]] = {
     # 의미 기반(data-name/data-click-area)이 난독화 클래스보다 오래 간다
     # (naver-blog-mcp selectors.py 원칙). 텍스트 매칭은 최후수단.
     "table_button": [
+        # 실제 클래스 (공개 구조 덤프 실측: text '표표 추가')
+        "button.se-table-toolbar-button",
         "button[data-name='table']",
         "[data-click-area*='table']",
         "button[aria-label*='표']",
         ".se-toolbar-item-table button",
         "[class*='toolbar'] [class*='table'] button",
+    ],
+    "undo_button": [
+        "button.se-undo-toolbar-button",
+        "button[aria-label*='실행 취소']",
+        "button[aria-label*='되돌리기']",
+        "button[title*='실행 취소']",
     ],
     "table_block": [
         ".se-table",
@@ -148,6 +160,7 @@ SELECTORS: dict[str, list[str]] = {
         "button[aria-label*='행 삽입']",
         "button[title*='행 추가']",
         "button[title*='아래에 행']",
+        "button[class*='se-table'][class*='add-row']",
         "[class*='add-row']",
         "[class*='insert-row']",
         "[class*='row-add']",
@@ -158,6 +171,7 @@ SELECTORS: dict[str, list[str]] = {
         "button[aria-label*='열 삽입']",
         "button[title*='열 추가']",
         "button[title*='오른쪽에 열']",
+        "button[class*='se-table'][class*='add-col']",
         "[class*='add-col']",
         "[class*='insert-col']",
         "[class*='col-add']",
@@ -167,6 +181,7 @@ SELECTORS: dict[str, list[str]] = {
         "button[aria-label*='행 삭제']",
         "button[aria-label*='행 제거']",
         "button[title*='행 삭제']",
+        "button[class*='se-table'][class*='delete-row']",
         "[class*='delete-row']",
         "[class*='remove-row']",
     ],
@@ -174,6 +189,7 @@ SELECTORS: dict[str, list[str]] = {
         "button[aria-label*='열 삭제']",
         "button[aria-label*='열 제거']",
         "button[title*='열 삭제']",
+        "button[class*='se-table'][class*='delete-col']",
         "[class*='delete-col']",
         "[class*='remove-col']",
         "[class*='delete-column']",
@@ -264,13 +280,13 @@ TOOL_TEXTS: dict[str, list[str]] = {
     "hr_button": ["구분선"],
     "table_button": ["표"],
     "table_add_row": ["행 추가", "아래에 행 추가", "아래 행 추가",
-                      "행 삽입", "아래에 행 삽입", "줄 추가",
-                      "아래에 줄 추가"],
+                      "위에 행 추가", "행 삽입", "아래에 행 삽입",
+                      "줄 추가", "아래에 줄 추가", "행 추가하기"],
     "table_add_col": ["열 추가", "오른쪽에 열 추가", "오른쪽 열 추가",
-                      "열 삽입", "오른쪽에 열 삽입", "칸 추가",
-                      "오른쪽에 칸 추가"],
-    "table_del_row": ["행 삭제", "행 제거", "줄 삭제"],
-    "table_del_col": ["열 삭제", "열 제거", "칸 삭제"],
+                      "왼쪽에 열 추가", "열 삽입", "오른쪽에 열 삽입",
+                      "칸 추가", "오른쪽에 칸 추가", "열 추가하기"],
+    "table_del_row": ["행 삭제", "행 제거", "줄 삭제", "행 삭제하기"],
+    "table_del_col": ["열 삭제", "열 제거", "칸 삭제", "열 삭제하기"],
     "link_button": ["링크"],
 }
 
@@ -801,13 +817,27 @@ def _click_table_tool(page, key: str, before_cells: int) -> bool:
 
 
 def _click_cell(page, index: int) -> None:
-    loc, _ = _cell_locator(page)
-    if loc is not None:
+    # td 자체를 누르면 셀 선택만 되고 캐럿이 안 들어갈 수 있어
+    # 셀 안 문단(.se-text-paragraph)을 먼저 누른다 (Tab 확장·타이핑용).
+    loc, total = _cell_locator(page)
+    if loc is None:
+        return
+    for sel in (".se-table td .se-text-paragraph",
+                ".se-table th .se-text-paragraph",
+                ".se-main-container table td .se-text-paragraph"):
         try:
-            loc.nth(index).click()
-            pace(0.3)
+            inner = page.locator(sel)
+            if inner.count() == total and total > 0:
+                inner.nth(index).click()
+                pace(0.3)
+                return
         except Exception:
-            pass
+            continue
+    try:
+        loc.nth(index).click()
+        pace(0.3)
+    except Exception:
+        pass
 
 
 def _try_context_menu(page, cell_index: int, key: str,
@@ -1148,9 +1178,11 @@ def _try_grid_picker(page, n_rows: int, n_cols: int) -> bool:
 
 
 # ---------------------------------------------------------------- 표 입력
-# 표는 붙여넣지 않는다 (2026-12-19 실사용: HTML 표 붙여넣기가
-# 텍스트로 박히고 Ctrl+Z 복구도 실패). 표 버튼 -> 행/열 선택 ->
-# 셀 단위 직접 타이핑만 쓴다. 아래 붙여넣기 헬퍼는 불릿 전용이다.
+# 1순위: 정확한 크기의 HTML 표 붙여넣기 (text/html + text/plain 둘 다).
+# 공개 실측에서 `<table><tbody><tr><td>` 붙여넣기는 se-table이 됐고,
+# 2026-12-19 실사용 실패는 text/plain을 뺀 HTML 단독 붙여넣기였다.
+# 표 버튼 기본 3x3의 행 늘리기·열 줄이기도 같은 날 실화면에서
+# 실패했으므로 크기 조정은 폴백으로만 쓴다.
 
 def _focus_body_caret_end(page) -> None:
     """본문 마지막 텍스트 영역(표 셀 제외) 끝으로 커서를 옮긴다."""
@@ -1174,15 +1206,99 @@ def _focus_body_caret_end(page) -> None:
     pace(0.3)
 
 
+def _table_html(rows: list[list[str]]) -> str:
+    """붙여넣기용 단순 표 HTML. 머리 행은 td+b (실측 방식)."""
+    out = ["<table><tbody>"]
+    for r, row in enumerate(rows):
+        out.append("<tr>")
+        for cell in row:
+            text = _html.escape(cell).replace("\n", "<br>")
+            if r == 0 and text:
+                text = f"<b>{text}</b>"
+            out.append(f"<td><p>{text or '<br>'}</p></td>")
+        out.append("</tr>")
+    out.append("</tbody></table>")
+    return "".join(out)
 
-def _paste_via_clipboard(page, html_text: str) -> bool:
-    """실제 클립보드에 HTML 표만 넣고 Ctrl+V. 성공하면 True.
 
-    text/plain(TSV)은 넣지 않는다 — 에디터가 HTML 표 변환을
-    거부하면 TSV가 본문 텍스트로 그대로 박히기 때문이다
-    (2026-12-18 실사용 회귀). HTML만 있으면 거부돼도 본문에
-    남는 건 HTML에서 추출된 텍스트뿐이라 Ctrl+Z 복구가 쉽다.
+def _cf_html_bytes(fragment: str) -> bytes:
+    """Windows CF_HTML 클립보드 형식 바이트 (오프셋은 바이트 기준)."""
+    prefix = "<html><body><!--StartFragment-->"
+    suffix = "<!--EndFragment--></body></html>"
+    header_tpl = ("Version:0.9\r\nStartHTML:{:010d}\r\n"
+                  "EndHTML:{:010d}\r\nStartFragment:{:010d}\r\n"
+                  "EndFragment:{:010d}\r\n")
+    header_len = len(header_tpl.format(0, 0, 0, 0).encode())
+    start_html = header_len
+    start_frag = start_html + len(prefix.encode())
+    end_frag = start_frag + len(fragment.encode())
+    end_html = end_frag + len(suffix.encode())
+    header = header_tpl.format(start_html, end_html, start_frag, end_frag)
+    return (header + prefix + fragment + suffix).encode()
+
+
+def _set_windows_html_clipboard(html_text: str, plain_text: str) -> bool:
+    """윈도우 네이티브 클립보드에 CF_HTML+유니코드 텍스트를 넣는다.
+
+    엑셀에서 복사한 표와 같은 형식이라 브라우저 클립보드 API보다
+    에디터가 표로 인식할 가능성이 높다. 윈도우가 아니면 False.
     """
+    import sys
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.RegisterClipboardFormatW.restype = wintypes.UINT
+        cf_html = user32.RegisterClipboardFormatW("HTML Format")
+        if not cf_html or not user32.OpenClipboard(None):
+            return False
+        try:
+            user32.EmptyClipboard()
+            ok = True
+            for fmt, data in ((cf_html, _cf_html_bytes(html_text)),
+                              (13, plain_text.encode("utf-16-le") + b"\x00\x00")):
+                handle = kernel32.GlobalAlloc(0x0002, len(data))  # MOVEABLE
+                if not handle:
+                    ok = False
+                    break
+                ptr = kernel32.GlobalLock(handle)
+                if not ptr:
+                    kernel32.GlobalFree(handle)
+                    ok = False
+                    break
+                ctypes.memmove(ptr, data, len(data))
+                kernel32.GlobalUnlock(handle)
+                if not user32.SetClipboardData(fmt, handle):
+                    kernel32.GlobalFree(handle)
+                    ok = False
+                    break
+                # 성공하면 소유권이 시스템으로 넘어가 해제하면 안 된다.
+            return ok
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
+def _paste_via_clipboard(page, html_text: str,
+                         plain_text: str | None = None) -> bool:
+    """클립보드에 text/html과 text/plain을 둘 다 넣고 Ctrl+V.
+
+    HTML 단독 붙여넣기는 2026-12-19 실사용에서 텍스트로 박혔다.
+    둘 다 넣는 방식이 공개 실측(표 7개 성공)과 엑셀 복사와 같다.
+    윈도우에서는 네이티브 CF_HTML을 먼저 시도한다.
+    """
+    if plain_text is None:
+        plain_text = re.sub(r"<[^>]+>", "\n", html_text)
+        plain_text = "\n".join(
+            line.strip() for line in plain_text.splitlines() if line.strip())
+    if _set_windows_html_clipboard(html_text, plain_text):
+        page.keyboard.press("Control+v")
+        pace()
+        return True
     ctx = getattr(page, "context", None)
     if ctx is not None:
         try:
@@ -1199,10 +1315,11 @@ def _paste_via_clipboard(page, html_text: str) -> bool:
         ok = page.evaluate(
             "async (arg) => { try {"
             " await navigator.clipboard.write([new ClipboardItem({"
-            "  'text/html': new Blob([arg.html], {type: 'text/html'})"
+            "  'text/html': new Blob([arg.html], {type: 'text/html'}),"
+            "  'text/plain': new Blob([arg.plain], {type: 'text/plain'})"
             " })]); return true;"
             " } catch (e) { return false; } }",
-            {"html": html_text})
+            {"html": html_text, "plain": plain_text})
     except Exception:
         return False
     if ok is not True:
@@ -1212,29 +1329,27 @@ def _paste_via_clipboard(page, html_text: str) -> bool:
     return True
 
 
-
-def _paste_via_event(page, html_text: str) -> bool:
-    """합성 paste 이벤트로 HTML 표 전달 (클립보드 권한이 안 될 때).
-
-    text/plain은 넣지 않는다 — HTML이 거부됐을 때 TSV 텍스트가
-    본문에 그대로 박히는 사고를 막기 위해서다.
-    """
+def _paste_via_event(page, html_text: str,
+                     plain_text: str | None = None) -> bool:
+    """합성 paste 이벤트로 HTML+평문 전달 (클립보드 권한이 안 될 때)."""
+    if plain_text is None:
+        plain_text = re.sub(r"<[^>]+>", "\n", html_text)
     try:
         ok = page.evaluate(
             "(arg) => { const dt = new DataTransfer();"
             " dt.setData('text/html', arg.html);"
+            " dt.setData('text/plain', arg.plain);"
             " const target = document.activeElement ||"
             "  document.querySelector('.se-main-container');"
             " if (!target) return false;"
             " const ev = new ClipboardEvent('paste',"
             "  {clipboardData: dt, bubbles: true, cancelable: true});"
             " target.dispatchEvent(ev); return true; }",
-            {"html": html_text})
+            {"html": html_text, "plain": plain_text})
     except Exception:
         return False
     pace()
     return ok is True
-
 
 
 def _last_table_texts(page) -> list[str] | None:
@@ -1276,16 +1391,90 @@ def _dump_table_controls(page, log: RunLog) -> None:
         log.warn(f"표 컨트롤 덤프(실패 진단용): {items!r}"[:3000])
 
 
-def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
-    """표 1개를 에디터에 넣는다. 붙여넣기는 쓰지 않는다.
+def _norm_body(text: str) -> str:
+    return " ".join(text.replace("\xa0", " ").split())
 
-    순서: 본문 끝으로 커서 이동 -> 표 버튼 클릭 -> 행/열 입력칸이
-    있으면 크기 지정+확인, 격자 선택 레이어면 원하는 크기 클릭,
-    기본 3x3이 바로 들어가면 경계 + 버튼 등으로 크기 조정 ->
-    셀 단위 직접 타이핑 -> 셀 수·내용 검증. 크기를 못 맞추거나
-    내용이 어긋나면 저장하지 않고 중단한다.
-    (2026-12-19 실사용: HTML 표 붙여넣기가 텍스트로 박히고
-    Ctrl+Z 복구도 실패해 붙여넣기 경로를 제거했다.)
+
+def _try_paste_table(page, rows: list[list[str]], before: int,
+                     before_cells: int, log: RunLog) -> bool:
+    """정확한 크기 표 붙여넣기 시도. 성공 True, 무반응/복구 후 False.
+
+    표가 생겼는데 크기·내용이 어긋나거나, 텍스트로 박힌 붙여넣기를
+    실행취소로 되돌리지 못하면 DraftAbort (깨진 본문 저장 방지).
+    """
+    n_rows, n_cols = len(rows), len(rows[0])
+    flat = [c for row in rows for c in row]
+    before_body = _norm_body(body_text(page))
+    _focus_body_caret_end(page)
+    plain_text = "\n".join("\t".join(row) for row in rows)
+    if not _paste_via_clipboard(page, _table_html(rows), plain_text):
+        return False
+    for _ in range(12):
+        if count_of(page, SELECTORS["table_block"]) > before:
+            break
+        page.wait_for_timeout(250)
+    tables_now = count_of(page, SELECTORS["table_block"])
+    if tables_now == before + 1:
+        _, cells_now = _cell_locator(page)
+        cur_rows, cur_cols = _last_table_dims(page, cells_now - before_cells)
+        texts = _last_table_texts(page)
+        norm = lambda t: " ".join(t.replace("\xa0", " ").split())  # noqa: E731
+        if (cur_rows, cur_cols) != (n_rows, n_cols) or \
+                cells_now - before_cells != len(flat) or \
+                (texts is not None and len(texts) == len(flat) and
+                 any(norm(a) != norm(b) for a, b in zip(texts, flat))):
+            _dump_table_controls(page, log)
+            raise DraftAbort(
+                f"붙여넣은 표가 원고와 달라 중단합니다 (원고 "
+                f"{n_rows}행x{n_cols}열, 화면 {cur_rows}행x{cur_cols}열 "
+                "— 깨진 표는 저장하지 않음. 이 글은 저장하지 마세요)")
+        log.warn(f"표 {n_rows}행x{n_cols}열을 HTML 붙여넣기로 넣었습니다 "
+                 "— 발행 전 표 모양을 눈으로 확인하세요")
+        pace()
+        _move_to_end(page)
+        return True
+    if tables_now != before:
+        raise DraftAbort(
+            f"표 붙여넣기 후 표 개수가 기대와 달라 중단합니다 "
+            f"({before}개 -> {tables_now}개 — 저장하지 않음)")
+    if _norm_body(body_text(page)) == before_body:
+        return False  # 무반응 -> 표 버튼 폴백
+    # 텍스트로 박힘: 실행취소로 원래 본문으로 돌아오는지 확인한다.
+    for _ in range(3):
+        page.keyboard.press("Control+z")
+        pace(0.6)
+        if _norm_body(body_text(page)) == before_body:
+            log.warn("표 붙여넣기가 텍스트로 들어가 실행취소로 되돌렸고, "
+                     "표 버튼 방식으로 폴백합니다")
+            _focus_body_caret_end(page)
+            return False
+    undo = first_visible(page, SELECTORS["undo_button"])
+    if undo is not None:
+        try:
+            undo.click()
+            pace(0.6)
+        except Exception:
+            pass
+        if _norm_body(body_text(page)) == before_body:
+            log.warn("표 붙여넣기가 텍스트로 들어가 실행취소 버튼으로 "
+                     "되돌렸고, 표 버튼 방식으로 폴백합니다")
+            _focus_body_caret_end(page)
+            return False
+    raise DraftAbort(
+        "표 붙여넣기가 표가 아닌 텍스트로 들어갔고 실행취소로도 "
+        "되돌리지 못해 중단합니다 — 깨진 상태로 저장하지 않습니다. "
+        "본문을 확인한 뒤 수동으로 다시 실행하세요")
+
+
+def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
+    """표 1개를 에디터에 넣는다.
+
+    1순위: 정확한 크기 HTML 표 붙여넣기 (html+plain 둘 다).
+    붙여넣기가 무반응이거나 텍스트 오염을 되돌린 경우에만 폴백:
+    표 버튼 -> 행/열 입력칸·격자·기본 3x3 크기 조정 -> 셀 타이핑.
+    (2026-12-19 실사용: 기본 3x3에서 행 늘리기 3->7행과 열 줄이기
+    3->2열이 모두 실패했고, HTML 단독 붙여넣기는 텍스트로 박혔다.)
+    크기를 못 맞추거나 내용이 어긋나면 저장하지 않고 중단한다.
     """
     rows = [[plain(c) for c in row] for row in block.rows]
     n_rows, n_cols = len(rows), len(rows[0])
@@ -1293,6 +1482,8 @@ def _input_table(page, block: Block, log: RunLog, preset=None) -> None:
     before = count_of(page, SELECTORS["table_block"])
     _, before_cells = _cell_locator(page)
 
+    if _try_paste_table(page, rows, before, before_cells, log):
+        return
     _focus_body_caret_end(page)
     if not _click_tool(page, "table_button"):
         raise DraftAbort(

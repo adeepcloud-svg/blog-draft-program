@@ -367,7 +367,8 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
     def do_paste():
         html_text = pending.pop("html", "")
         import re as _re
-        cell_texts = _re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", html_text)
+        cell_texts = [_re.sub(r"<[^>]+>", "", c) for c in
+                      _re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", html_text)]
 
         def make_table():
             first_row = html_text.split("</tr>")[0]
@@ -401,6 +402,7 @@ def table_page(with_add_row=True, with_del=True, tab_adds_row=False,
 
     def fake_evaluate(js, arg=None):
         if "navigator.clipboard.write" in js:
+            page._clipboard_arg = arg or {}
             if paste is None:
                 return False
             pending.update(arg or {})
@@ -517,27 +519,44 @@ check("표 8×3: 왼쪽 경계 맨 아래 + 버튼으로 행 추가 (실측 방�
       state == {"rows": 8, "cols": 3} and page.mouse_clicks
       and all(x < 100 for x, _y in page.mouse_clicks))
 
-# v2.0.8: 표 붙여넣기 제거 (2026-12-19 실사용: HTML 표가 텍스트로
-# 박히고 Ctrl+Z 복구도 실패). 표 버튼+셀 직접 입력만 쓴다.
+# v2.0.9: 정확한 크기 표 붙여넣기 1순위 (html+plain 둘 다).
+# 2026-12-19 실사용 실패 크기 그대로: 7행x3열(행 늘리기 실패)과
+# 7행x2열(열 줄이기 실패)이 크기 조정 없이 들어가야 한다.
+rows7x3 = [[f"r{r}c{c}" for c in range(3)] for r in range(7)]
+rows7x2 = [[f"r{r}c{c}" for c in range(2)] for r in range(7)]
+for _rows, _dims in ((rows7x3, {"rows": 7, "cols": 3}),
+                     (rows7x2, {"rows": 7, "cols": 2})):
+    page, state = table_page(with_add_row=False, with_del=False,
+                             paste="ok", with_table_button=False)
+    naver_editor._input_table(page, Block(kind="table", rows=_rows),
+                              log_tmp())
+    check(f"표 {_dims['rows']}x{_dims['cols']}: 붙여넣기로 정확한 크기 삽입"
+          " (크기 조정·표 버튼 불필요)",
+          state == _dims and "Control+v" in page.keys)
+check("붙여넣기 클립보드: html+plain 둘 다, 단순 table/tbody/td",
+      page._clipboard_arg["html"].startswith("<table><tbody><tr><td><p><b>")
+      and page._clipboard_arg["plain"].splitlines()[0] == "r0c0\tr0c1")
+
+# 붙여넣기가 텍스트로 박히면 실행취소로 되돌린 뒤 표 버튼 폴백
 page, state = table_page(with_add_row=True, paste="text",
                          with_table_button=True)
 naver_editor._input_table(page, Block(kind="table", rows=rows8x3), log_tmp())
-check("표 8×3: 붙여넣기 없이 표 버튼+셀 입력 (오염·중복 없음)",
+check("표 8×3: 붙여넣기 오염 시 되돌리고 표 버튼 폴백 (중복 없음)",
       state == {"rows": 8, "cols": 3}
-      and "Control+v" not in page.keys
+      and "Control+z" in page.keys
       and page.typed_text.count("r0c0") == 1
       and page.typed_text.count("r7c2") == 1)
 
-page, state = table_page(with_add_row=False, paste="ok",
+# 붙여넣기 무반응 + 표 버튼도 없으면 중단
+page, state = table_page(with_add_row=False, paste=None,
                          with_table_button=False)
 try:
     naver_editor._input_table(page, Block(kind="table", rows=rows8x3),
                               log_tmp())
-    check("표 버튼 없으면 중단(붙여넣기로 우회 안 함)", False)
+    check("붙여넣기 무반응+표 버튼 없으면 중단", False)
 except DraftAbort as e:
-    check("표 버튼 없으면 중단(붙여넣기로 우회 안 함)",
-          "표 삽입 버튼" in str(e) and "r0c0" not in page.typed_text
-          and "Control+v" not in page.keys)
+    check("붙여넣기 무반응+표 버튼 없으면 중단",
+          "표 삽입 버튼" in str(e) and "r0c0" not in page.typed_text)
 
 # 격자 선택 레이어: 표 버튼 -> 5x5 격자에서 크기 클릭 (8행은 격자
 # 최대 5행으로 넣고 경계 +로 늘림)
@@ -604,8 +623,9 @@ check("표 8×3: 행/열 입력칸으로 크기 지정+셀 입력",
       and all(f"r{r}c{c}" in page.typed_text
               for r in range(8) for c in range(3)))
 
-check("표 버튼 셀렉터: 의미 기반(data-name)이 클래스보다 앞",
-      naver_editor.SELECTORS["table_button"][0] == "button[data-name='table']")
+check("표 버튼 셀렉터: 실제 클래스(se-table-toolbar-button)가 앞",
+      naver_editor.SELECTORS["table_button"][0]
+      == "button.se-table-toolbar-button")
 
 page, state = table_page(with_add_row=False)
 try:
@@ -671,10 +691,20 @@ check("HTML: script 이스케이프", "<script>" not in html_out)
 check("HTML: 표+셀 이스케이프", "<table " in html_out and "a&lt;b" in html_out and "data-ke-align" in html_out)
 check("HTML: 굵게 변환", "<strong>굵게</strong>" in html_out)
 
-# v2.0.8: 네이버 표 붙여넣기 경로 제거 확인
-check("네이버 표: 붙여넣기 함수 없음 (표 버튼+셀 입력만)",
-      not hasattr(naver_editor, "_try_paste_table")
-      and not hasattr(naver_editor, "_table_html"))
+# v2.0.9: 네이버 표 붙여넣기(html+plain) + CF_HTML 형식 확인
+check("네이버 표: 붙여넣기 함수와 단순 표 HTML 생성",
+      hasattr(naver_editor, "_try_paste_table")
+      and naver_editor._table_html([["a", "b"]]).startswith(
+          "<table><tbody><tr><td><p><b>a</b></p></td>"))
+_cf = naver_editor._cf_html_bytes("<table><tbody></tbody></table>")
+import re as _re2
+_off = {k.decode(): int(v) for k, v in
+        _re2.findall(rb"(StartHTML|EndHTML|StartFragment|EndFragment):(\d+)",
+                     _cf)}
+check("CF_HTML 오프셋이 fragment 위치와 일치",
+      _cf[_off["StartFragment"]:_off["EndFragment"]]
+      == b"<table><tbody></tbody></table>"
+      and _off["EndHTML"] == len(_cf))
 check("티스토리 셀렉터: 실측 제목/태그/카테고리/첨부",
       tistory_editor.SELECTORS["title"][0] == "#post-title-inp"
       and tistory_editor.SELECTORS["tag_input"][0] == "#tagText"
