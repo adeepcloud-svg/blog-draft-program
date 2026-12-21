@@ -1,0 +1,49 @@
+name: Build pc-diagnosis exe
+on:
+  push:
+    branches: [pc-diagnosis]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $line = Select-String -Path pc-diagnosis/pc_diagnosis.py -Pattern 'VERSION = "(.+)"'
+          $version = $line.Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Check existing release
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          gh release view "pc-diagnosis-v${{ steps.ver.outputs.version }}" *> $null
+          if ($LASTEXITCODE -eq 0) { "exists=true" >> $env:GITHUB_OUTPUT }
+          else { "exists=false" >> $env:GITHUB_OUTPUT }
+          exit 0
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.exists == 'false'
+        with:
+          python-version: "3.12"
+      - name: Selftest and build exe
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          python pc-diagnosis/pc_diagnosis.py --selftest
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name pc-diagnosis pc-diagnosis/pc_diagnosis.py
+          if (-not (Test-Path dist/pc-diagnosis.exe)) { throw "exe not built" }
+      - name: Release
+        if: steps.check.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "pc-diagnosis-v${{ steps.ver.outputs.version }}" dist/pc-diagnosis.exe --target pc-diagnosis --title "꼼꼼이 PC 진단 v${{ steps.ver.outputs.version }}" --notes "더블클릭으로 여는 PC 진단 프로그램. 진단 시작 → 리포트 복사 → 꼼꼼이에게 보내기."
