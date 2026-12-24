@@ -16,6 +16,11 @@
   python -m draft_program shopping <폴더>   # 쇼핑커넥트 링크 매칭·배치 미리보기
   python -m draft_program pilot    <폴더> [--execute]   # 부의 캔버스 파일럿
   python -m draft_program run      <폴더> [--execute]   # 블로그 4곳+클립 임시저장
+  python -m draft_program doc-paste <Doc링크> --blog <블로그> [--execute]
+                                             # Google Docs 복사·붙여넣기 임시저장
+                                             # [--title 제목] [--category 카테고리]
+                                             # [--topic 주제] [--tags 태그1,태그2]
+                                             # [--profile 폴더] [--drive-profile 폴더]
   python -m draft_program run-day  <날짜폴더> [--execute] # 하루치 순차
   python -m draft_program probe    <블로그> [write|clip|stats|drafts]
                                              # 화면 덤프(읽기만, 셀렉터 확정용)
@@ -294,6 +299,47 @@ def _cmd_queue(args: list[str]) -> int:
     return 0 if all(r.get("status") == "done" for r in results) else 1
 
 
+def _cmd_doc_paste(args: list[str]) -> int:
+    """Google Docs 복사·붙여넣기 모드. 기본 dry-run, 발행 없음."""
+    from .runner import run_doc_paste
+    options: dict[str, str] = {}
+    execute_flag = "--execute" in args
+    rest = [a for a in args if a != "--execute"]
+    value_flags = ("--blog", "--title", "--category", "--topic",
+                   "--tags", "--profile", "--drive-profile")
+    positional: list[str] = []
+    i = 0
+    while i < len(rest):
+        if rest[i] in value_flags:
+            if i + 1 >= len(rest):
+                print(__doc__)
+                return 2
+            options[rest[i]] = rest[i + 1]
+            i += 2
+        elif rest[i].startswith("--"):
+            print(f"알 수 없는 옵션: {rest[i]}")
+            print(__doc__)
+            return 2
+        else:
+            positional.append(rest[i])
+            i += 1
+    if len(positional) != 1 or "--blog" not in options:
+        print("사용법: doc-paste <Google Docs 링크> "
+              "--blog buyi-canvas|wondercode [--execute] "
+              "[--title 제목] [--category 카테고리] [--topic 주제] "
+              "[--tags 태그1,태그2] [--profile 폴더] [--drive-profile 폴더]")
+        return 2
+    tags = [t.strip() for t in options.get("--tags", "").split(",")
+            if t.strip()]
+    return run_doc_paste(
+        options["--blog"], positional[0], execute_flag=execute_flag,
+        title=options.get("--title", ""),
+        category=options.get("--category", ""),
+        topic=options.get("--topic", ""), tags=tags,
+        profile=options.get("--profile", ""),
+        drive_profile=options.get("--drive-profile", ""))
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     if argv[:1] == ["update"]:
@@ -306,6 +352,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_queue(argv[1:])
     if argv[:1] == ["import-drive"]:
         return _cmd_import_drive(argv[1:])
+    if argv[:1] == ["doc-paste"]:
+        return _cmd_doc_paste(argv[1:])
     if argv[:1] in (["run"], ["run-day"]):
         from .runner import run_day, run_package
         rest = argv[1:]

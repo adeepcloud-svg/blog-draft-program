@@ -48,6 +48,14 @@
       폴더·zip·공유 링크에서 docx/md/txt+이미지+안내 문서를 패키지 형식으로
       변환 (제목·썸네일 문구·태그는 안내 문서에서 추출, 추정 항목은 경고+
       _import_report.txt). 테스트 28건 (`tests/run_drive_import_tests.py`)
+- [x] Google Docs 복사·붙여넣기 모드 (`doc_paste.py`, v2.1.0, 2026-12-24) —
+      Doc을 열어 전체 복사→네이버 본문 그대로 붙여넣기(본문 타이핑 없음),
+      번호 소제목을 인용구(왼쪽 세로 바) 형식으로 자동 변환 시도
+      (문단 서식 드롭다운 quotation→버티컬 라인 스타일, 폴백
+      sectionTitle→굵게+19px→원문 유지+체크리스트), 임시저장 개수
+      증가로 저장 확인. GUI 버튼+CLI `doc-paste`. 테스트 35건
+      (`tests/run_doc_paste_tests.py`). 인용구 스타일 버튼 라벨과
+      Doc 이미지·표 붙여넣기는 실화면 미검증 (로그에 후보 라벨·개수 기록)
 - [ ] **남은 것: 노트북 첫 실행에서 실화면 셀렉터 확정** (probe 덤프 대조).
       안 맞으면 입력하지 않고 중단하는 fail-closed 설계라, 첫 실행은
       부의 캔버스 1편으로 확인하는 것을 권장 (MANUAL.md)
@@ -63,6 +71,8 @@ python -m draft_program plan     <원고폴더>   # 파일럿 실행 계획 (dry
 python -m draft_program keyword  <원고폴더>   # 업리카 판정 데이터로 제목·태그 점검
 python -m draft_program shopping <원고폴더>   # 쇼핑커넥트 매칭·배치 미리보기
 python -m draft_program run      <원고폴더> [--execute]  # 4곳+클립 임시저장
+python -m draft_program doc-paste <Doc링크> --blog buyi-canvas [--execute]
+                                             # Doc 복사·붙여넣기 임시저장 (네이버만)
 python -m draft_program run-day  <날짜폴더> [--execute]  # 하루치 순차
 python -m draft_program probe    <블로그> [write|clip|stats|drafts]
 python -m draft_program stats    collect <블로그> | dashboard | demo | import <파일>

@@ -137,6 +137,22 @@ class BrowserSession:
         """임시저장을 세션 크롬에서 실행한다 (창을 닫지 않는다)."""
         return self._submit(lambda: self._execute_package(root, profile))
 
+    def execute_doc_paste(self, doc_url: str, blog: str,
+                          drive_profile: str, blog_profile: str,
+                          title: str = "", category: str = "",
+                          topic: str = "",
+                          tags: list[str] | None = None) -> int:
+        """Google Docs 복사·붙여넣기 임시저장 (창을 닫지 않는다).
+
+        드라이브 프로필 창에서 Doc을 복사하고 블로그 프로필 창에
+        붙여넣는다. 두 창을 동시에 열어 둔 채 쓰므로 구글/네이버
+        로그인 세션이 서로를 풀지 않는다. 로그인은 사용자가 직접
+        해 둔 상태를 쓰며 비밀번호는 받지 않는다. 발행 없음.
+        """
+        return self._submit(lambda: self._execute_doc_paste(
+            doc_url, blog, drive_profile, blog_profile,
+            title, category, topic, tags))
+
     def execute_queue(self, items, on_result=None) -> list[dict]:
         """여러 원고를 각자 프로필로 순차 임시저장한다.
 
@@ -396,6 +412,17 @@ class BrowserSession:
             pass
         # page를 넘기면 runner가 브라우저를 새로 열거나 닫지 않는다.
         return run_package(root, execute_flag=True, page=page)
+
+    def _execute_doc_paste(self, doc_url, blog, drive_profile,
+                           blog_profile, title, category, topic,
+                           tags) -> int:
+        from .runner import run_doc_paste
+        doc_page = self._page_for(drive_profile, "drive")
+        naver_page = self._page_for(blog_profile, "naver")
+        return run_doc_paste(
+            blog, doc_url, execute_flag=True, title=title,
+            category=category, topic=topic, tags=tags,
+            doc_page=doc_page, naver_page=naver_page)
 
     # ------------------------------------------------------------ 큐 실행
     def _execute_queue(self, items: list[dict], on_result=None) -> list[dict]:

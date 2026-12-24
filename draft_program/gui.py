@@ -88,8 +88,8 @@ def main() -> int:
     root = tk.Tk()
     from .updater import VERSION
     root.title(f"블로그 임시저장 프로그램 v{VERSION}")
-    root.geometry("960x900")
-    root.minsize(800, 700)
+    root.geometry("960x980")
+    root.minsize(800, 800)
 
     style = ttk.Style(root)
     try:
@@ -394,6 +394,11 @@ def main() -> int:
                         "sync_dir": sync_var.get().strip(),
                         "drive_link": link_var.get().strip(),
                         "blog_choice": blog_var.get()})
+        try:
+            data.update({"doc_link": doc_link_var.get().strip(),
+                         "doc_title": doc_title_var.get().strip()})
+        except NameError:
+            pass  # Doc 섹션이 아직 만들어지기 전 호출
         settings.update(data)
         _save_settings(data)
 
@@ -826,6 +831,89 @@ def main() -> int:
             list(row_link.winfo_children()):
         if isinstance(child, ttk.Button):
             buttons.append(child)
+
+    # --- Google Docs 복사·붙여넣기 임시저장 (네이버 블로그만) ---
+    ttk.Label(
+        outer,
+        text="Google Docs 복사·붙여넣기 임시저장 (부의 캔버스·원더코드만, "
+             "위 [블로그:]에서 선택)",
+        font=font_bold).grid(row=20, column=0, sticky="w", pady=(14, 0))
+    row_doc = ttk.Frame(outer)
+    row_doc.grid(row=21, column=0, sticky="ew", pady=(4, 6))
+    row_doc.columnconfigure(1, weight=1)
+    ttk.Label(row_doc, text="Doc 링크:").grid(row=0, column=0, padx=(0, 4))
+    doc_link_var = tk.StringVar(value=settings.get("doc_link", ""))
+    ttk.Entry(row_doc, textvariable=doc_link_var).grid(
+        row=0, column=1, sticky="ew", padx=(0, 8))
+    ttk.Label(row_doc, text="제목(선택):").grid(row=0, column=2, padx=(0, 4))
+    doc_title_var = tk.StringVar(value=settings.get("doc_title", ""))
+    ttk.Entry(row_doc, textvariable=doc_title_var, width=28).grid(
+        row=0, column=3, sticky="ew")
+
+    def confirm_doc_paste() -> None:
+        if running["on"]:
+            return
+        blog = blog_hint()
+        if blog not in ("buyi-canvas", "wondercode"):
+            messagebox.showwarning(
+                "블로그 선택",
+                "Doc 복사·붙여넣기는 네이버 블로그만 됩니다.\n"
+                "위 [블로그:]에서 부의 캔버스나 원더코드를 골라주세요.")
+            return
+        doc_link = doc_link_var.get().strip()
+        if not doc_link:
+            messagebox.showwarning(
+                "링크 확인",
+                "Google Docs 문서 링크를 붙여넣으세요.\n"
+                "(Doc을 열고 주소창의 docs.google.com/document/d/... "
+                "링크를 복사하면 됩니다.)")
+            return
+        if not messagebox.askyesno(
+                "Doc 복사·붙여넣기 임시저장 확인",
+                "Doc을 열어 전체 복사한 뒤 네이버 본문에 그대로 "
+                "붙여넣고, 번호 소제목을 인용구(왼쪽 세로 바) "
+                "형식으로 바꿔 임시저장까지 실행합니다. "
+                "(발행은 안 합니다)\n\n"
+                "· 구글·네이버 로그인은 직접 해 둔 상태를 씁니다. "
+                "로그인이 풀려 있으면 로그인 화면에서 직접 로그인한 "
+                "뒤 다시 눌러주세요.\n"
+                "· 제목 칸이 비어 있으면 Doc 문서 제목을 씁니다.\n"
+                "· 카테고리·주제는 블로그 기본값으로 설정하고, "
+                "태그는 발행 전 직접 넣어주세요.\n"
+                "· 임시저장 목록에 같은 글이 이미 있지 않나요? "
+                "(중복 방지)\n\n계속할까요?"):
+            return
+        save_all()
+        from .profiles import ensure_profile
+        base = Path(profile_var.get().strip())
+        base = base.parent if base.name == "profiles" else base
+        blog_profile = str(ensure_profile(base, blog))
+        drive_profile = str(Path(profile_var.get().strip()) / "drive")
+        Path(drive_profile).mkdir(parents=True, exist_ok=True)
+        title = doc_title_var.get().strip()
+        from .drive_import import BLOG_DEFAULTS
+        defaults = BLOG_DEFAULTS.get(blog, {})
+
+        def work() -> int:
+            return session.execute_doc_paste(
+                doc_link, blog, drive_profile, blog_profile,
+                title=title, category=defaults.get("category", ""),
+                topic=defaults.get("topic", ""))
+
+        run_background("Doc 복사·붙여넣기 임시저장", work)
+
+    row_doc_btn = ttk.Frame(outer)
+    row_doc_btn.grid(row=22, column=0, sticky="ew")
+    doc_paste_btn = ttk.Button(
+        row_doc_btn, text="Doc 그대로 복사해 임시저장",
+        style="Run.TButton", command=confirm_doc_paste)
+    doc_paste_btn.pack(side="left", padx=(0, 8))
+    buttons.append(doc_paste_btn)
+    ttk.Label(
+        row_doc_btn,
+        text="본문은 타이핑하지 않고 Doc에서 복사해 붙여넣습니다. "
+             "소제목 변환이 안 된 줄은 로그 체크리스트에 남습니다.").pack(
+        side="left")
 
     log("안녕하세요! 처음에는 블로그별 로그인 버튼을 하나씩 눌러 "
         "각 계정으로 한 번씩만 로그인해 두세요.\n"

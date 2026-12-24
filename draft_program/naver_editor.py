@@ -2126,7 +2126,10 @@ def _set_category_topic_tags(page, pkg: Package, log: RunLog) -> None:
     그대로 남는지는 실화면 미검증이라 체크리스트로 남긴다.
     """
     meta = pkg.meta
-    category = str(meta["category"]).strip()
+    # 카테고리 없이 태그/주제만 지정하는 경우도 받는다 (Doc 복사·
+    # 붙여넣기 모드). 원고 패키지 경로는 _preflight에서 카테고리를
+    # 먼저 강제하므로 기존 동작은 변하지 않는다.
+    category = str(meta.get("category", "") or "").strip()
     topic = str(meta.get("topic", "")).strip()
     tags = sanitize_tags(meta.get("tags"), pkg.title, limit=10)
 
@@ -2135,7 +2138,11 @@ def _set_category_topic_tags(page, pkg: Package, log: RunLog) -> None:
         # 카테고리를 못 찾아도 중단하지 않는다. 본문 입력이 이미 끝난
         # 뒤라 중단하면 입력이 전부 날아가므로, 경고+체크리스트를 남기고
         # 임시저장까지 진행해 발행 전에 직접 고르게 한다.
-        if panel:
+        if not category:
+            log.warn("카테고리가 지정되지 않아 설정하지 않음 — "
+                     "임시저장은 진행하니 발행 전 직접 선택하세요")
+            log.checklist("카테고리 직접 설정 필요 (지정하지 않음)")
+        elif panel:
             matched = _set_panel_choice(page, category)
             if matched:
                 if matched != category:
